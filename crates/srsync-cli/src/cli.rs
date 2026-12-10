@@ -70,7 +70,7 @@ pub struct ServeArgs {
     /// Path to daemon configuration file
     #[arg(long, default_value = "/etc/srsync/srsyncd.toml")]
     pub config: PathBuf,
-    /// Override listen address (e.g. [::]:8730 or 127.0.0.1:9000)
+    /// Override listen address (e.g. [::\]:8730 or 127.0.0.1:9000)
     #[arg(long)]
     pub listen: Option<String>,
     /// Override listen port
