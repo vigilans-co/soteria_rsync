@@ -567,6 +567,8 @@ pub async fn run_receiver(
     let mut installed_map: HashMap<FileId, InstalledEntry> = HashMap::new();
     let mut dir_order: Vec<FileId> = vec![FileId(0)];
     let mut list_end: Option<ListEnd> = None;
+    let mut seen_scanned_entries: u64 = 0;
+    let mut seen_scanned_bytes: u64 = 0;
 
     let compare_t0 = Instant::now();
 
@@ -633,16 +635,18 @@ pub async fn run_receiver(
                         acc.push((FileId(dl.first.0 + i as u64), e));
                     }
                     if batch_entries > 0 {
+                        seen_scanned_entries = seen_scanned_entries.saturating_add(batch_entries);
                         ctx.events
                             .counters
                             .scanned_entries
-                            .fetch_add(batch_entries, Ordering::Relaxed);
+                            .fetch_max(seen_scanned_entries, Ordering::Relaxed);
                     }
                     if batch_bytes > 0 {
+                        seen_scanned_bytes = seen_scanned_bytes.saturating_add(batch_bytes);
                         ctx.events
                             .counters
                             .scanned_bytes
-                            .fetch_add(batch_bytes, Ordering::Relaxed);
+                            .fetch_max(seen_scanned_bytes, Ordering::Relaxed);
                     }
                     if !is_last {
                         continue;

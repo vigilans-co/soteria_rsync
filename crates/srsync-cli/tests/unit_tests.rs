@@ -658,3 +658,100 @@ allow = ["alice"]
     let _ = g.flush();
     drop(g);
 }
+
+#[test]
+fn counters_merge_remote_progress_push_and_pull() {
+    use std::sync::atomic::Ordering;
+    use srsync_engine::Counters;
+
+    // Push: local is sender (scan counters), remote is receiver (transfer/up-to-date/active).
+    let push_c = Counters::new();
+    push_c.scanned_entries.store(10, Ordering::Relaxed);
+    push_c.scanned_bytes.store(500_000, Ordering::Relaxed);
+    push_c.scan_done.store(true, Ordering::Relaxed);
+
+    let remote_recv_snap = ProgressSnapshot {
+        scan_done: false,
+        scanned_entries: 99,
+        scanned_bytes: 999_999,
+        examined_entries: 10,
+        up_to_date_files: 3,
+        up_to_date_bytes: 100_000,
+        transferred_files: 4,
+        transferred_bytes: 250_000,
+        matched_bytes: 50_000,
+        literal_bytes: 200_000,
+        deleted: 2,
+        warnings: 1,
+        errors: 0,
+        active: vec![ActiveTransfer {
+            path: b"big.dat".to_vec(),
+            size: 150_000,
+            done: 75_000,
+            mode: TransferMode::Whole,
+            files: 1,
+        }],
+    };
+    push_c.merge_remote_progress(remote_recv_snap, true);
+    let s = push_c.snapshot();
+    // Local scan counters must be preserved (not overwritten by remote receiver).
+    assert_eq!(s.scanned_entries, 10);
+    assert_eq!(s.scanned_bytes, 500_000);
+    assert!(s.scan_done);
+    // Remote receiver counters & active transfers must be merged.
+    assert_eq!(s.examined_entries, 10);
+    assert_eq!(s.up_to_date_files, 3);
+    assert_eq!(s.up_to_date_bytes, 100_000);
+    assert_eq!(s.transferred_files, 4);
+    assert_eq!(s.transferred_bytes, 250_000);
+    assert_eq!(s.matched_bytes, 50_000);
+    assert_eq!(s.literal_bytes, 200_000);
+    assert_eq!(s.deleted, 2);
+    assert_eq!(s.warnings, 1);
+    assert_eq!(s.active.len(), 1);
+    assert_eq!(s.active[0].path, b"big.dat");
+    assert_eq!(s.active[0].done, 75_000);
+
+    // Subsequent snapshot with empty active clears remote active transfers.
+    push_c.merge_remote_progress(
+        ProgressSnapshot {
+            transferred_files: 7,
+            transferred_bytes: 400_000,
+            active: vec![],
+            ..Default::default()
+        },
+        true,
+    );
+    let s2 = push_c.snapshot();
+    assert_eq!(s2.transferred_files, 7);
+    assert_eq!(s2.transferred_bytes, 400_000);
+    assert!(s2.active.is_empty());
+
+    // Pull: local is receiver (transfer/active), remote is sender (scan counters).
+    let pull_c = Counters::new();
+    pull_c.transferred_bytes.store(80_000, Ordering::Relaxed);
+    let _local_guard = pull_c.start_active(b"pull.bin".to_vec(), 200_000, TransferMode::Delta, 1);
+    pull_c.merge_remote_progress(
+        ProgressSnapshot {
+            scanned_entries: 42,
+            scanned_bytes: 1_000_000,
+            transferred_bytes: 0,
+            active: vec![],
+            ..Default::default()
+        },
+        false,
+    );
+    let sp = pull_c.snapshot();
+    assert_eq!(sp.scanned_entries, 42);
+    assert_eq!(sp.scanned_bytes, 1_000_000);
+    assert_eq!(sp.transferred_bytes, 80_000);
+    assert_eq!(sp.active.len(), 1);
+    assert_eq!(sp.active[0].path, b"pull.bin");
+
+    // tick_final emits without panicking across modes.
+    for mode in [ProgressMode::Bar, ProgressMode::Plain, ProgressMode::Json, ProgressMode::Off] {
+        let mut r = ProgressReporter::new(mode);
+        r.tick_final(&push_c);
+        r.finish();
+    }
+}

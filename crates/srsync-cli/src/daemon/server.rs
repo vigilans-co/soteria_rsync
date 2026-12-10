@@ -13,9 +13,8 @@ use srsync_net::{
     peer_info, server_config,
 };
 use srsync_proto::{
-    Abort, AbortCode, Control, Direction, EventFrame, HELLO_DEADLINE, HelloAck, Link,
-    MIN_PROTOCOL, PROTOCOL_VERSION, caps, read_frame_async, stream_kind,
-    write_frame_async,
+    Abort, AbortCode, Control, Direction, EventFrame, EventLevel, HELLO_DEADLINE, HelloAck, Link,
+    MIN_PROTOCOL, PROTOCOL_VERSION, caps, read_frame_async, stream_kind, write_frame_async,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -468,23 +467,58 @@ async fn handle_connection(
             opts.bwlimit = grant.bwlimit;
             opts.jobs = grant.max_streams;
             let (event_sink, mut event_rx) = EventSink::new(hello.event_level);
+            let ev_counters = event_sink.counters.clone();
+            let emit_progress = hello.event_level >= EventLevel::Progress;
 
-            // Open unidirectional Events stream to client.
+            // Open unidirectional Events stream to client (§7.5, §11.1).
             let ev_link = link.clone();
             let ev_cancel = cancel.clone();
             let ev_task = tokio::spawn(async move {
                 if let Ok(mut ev_w) = ev_link.open_uni().await
                     && ev_w.write_all(&[stream_kind::EVENTS]).await.is_ok()
                 {
-                    while let Some(ev) = event_rx.recv().await {
-                        if ev_cancel.is_cancelled() {
-                            break;
-                        }
-                        if write_frame_async(&mut ev_w, &EventFrame::Event(ev))
-                            .await
-                            .is_err()
-                        {
-                            break;
+                    let mut progress_tick = tokio::time::interval_at(
+                        tokio::time::Instant::now() + Duration::from_millis(200),
+                        Duration::from_millis(200),
+                    );
+                    progress_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = ev_cancel.cancelled() => break,
+                            _ = progress_tick.tick(), if emit_progress => {
+                                if write_frame_async(
+                                    &mut ev_w,
+                                    &EventFrame::Progress(ev_counters.snapshot()),
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            maybe_ev = event_rx.recv() => {
+                                match maybe_ev {
+                                    Some(ev) => {
+                                        if write_frame_async(&mut ev_w, &EventFrame::Event(ev))
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    None => {
+                                        if emit_progress {
+                                            let _ = write_frame_async(
+                                                &mut ev_w,
+                                                &EventFrame::Progress(ev_counters.snapshot()),
+                                            )
+                                            .await;
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
                         }
                     }
                     let _ = write_frame_async(&mut ev_w, &EventFrame::End).await;
@@ -518,7 +552,13 @@ async fn handle_connection(
                         trailing_slash: rp.trailing_slash,
                         protect_root: true,
                     };
-                    match run_receiver(ctx, dest).await {
+                    let recv_res = run_receiver(ctx, dest).await;
+                    if recv_res.is_err() {
+                        cancel.cancel();
+                    }
+                    // Write EventFrame::End before Control::Finished / Abort (§7.5).
+                    let _ = tokio::time::timeout(Duration::from_secs(2), ev_task).await;
+                    match recv_res {
                         Ok(recv_stats) => {
                             let _ = write_frame_async(
                                 &mut ctrl_w,
@@ -595,6 +635,11 @@ async fn handle_connection(
                         Some(r) => r,
                         None => sender_handle.await,
                     };
+                    if !matches!(final_sender_res, Ok(Ok(_))) {
+                        cancel.cancel();
+                    }
+                    // Write EventFrame::End before Control::FinishedAck / Abort (§7.5).
+                    let _ = tokio::time::timeout(Duration::from_secs(2), ev_task).await;
                     match final_sender_res {
                         Ok(Ok(send_stats)) if !peer_aborted => {
                             let _ = write_frame_async(
@@ -632,7 +677,6 @@ async fn handle_connection(
             }
 
             let _ = ctrl_w.shutdown().await;
-            let _ = tokio::time::timeout(Duration::from_secs(2), ev_task).await;
             let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
         }
         _ => {

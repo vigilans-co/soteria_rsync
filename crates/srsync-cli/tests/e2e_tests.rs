@@ -601,6 +601,66 @@ allow = ["alice@test"]
     assert!(push_del.status.success(), "stderr: {}", String::from_utf8_lossy(&push_del.stderr));
     assert!(!mod_rw.join("stale_on_server.txt").exists());
     assert!(log_json_file.exists());
+    let push_del_stderr = String::from_utf8_lossy(&push_del.stderr);
+    let push_del_progress: Vec<serde_json::Value> = push_del_stderr
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["type"] == "progress")
+        .collect();
+    assert!(
+        !push_del_progress.is_empty(),
+        "expected JSON progress lines on Push, stderr:\n{push_del_stderr}"
+    );
+    let last_del_prog = push_del_progress.last().unwrap();
+    assert!(last_del_prog["scanned_bytes"].as_u64().unwrap() >= 600_000);
+    assert_eq!(
+        last_del_prog["done_bytes"].as_u64().unwrap(),
+        last_del_prog["scanned_bytes"].as_u64().unwrap(),
+        "Push up-to-date progress should reach 100%, got: {last_del_prog}"
+    );
+    assert!(last_del_prog["up_to_date_files"].as_u64().unwrap() >= 2);
+    assert_eq!(last_del_prog["deleted"].as_u64().unwrap(), 1);
+
+    // 7b. Push fresh multi-MiB file with --bwlimit and --progress=json: verify live Push progress updates!
+    let prog_src = tmp.path().join("prog_src");
+    fs::create_dir_all(&prog_src).unwrap();
+    let prog_payload = pseudo_bytes(1_500_000, 777);
+    fs::write(prog_src.join("stream.bin"), &prog_payload).unwrap();
+    let push_prog = run_cli_async(vec![
+        "--bwlimit".into(),
+        "2M".into(),
+        "--progress=json".into(),
+        "--port".into(),
+        port_s.clone(),
+        "-4".into(),
+        "--identity".into(),
+        alice_key.to_string_lossy().into(),
+        "--known-hosts".into(),
+        kh_path.to_string_lossy().into(),
+        format!("{}/", prog_src.display()),
+        "127.0.0.1:backup/prog_dst/".into(),
+    ])
+    .await;
+    assert!(push_prog.status.success(), "stderr: {}", String::from_utf8_lossy(&push_prog.stderr));
+    let push_prog_stderr = String::from_utf8_lossy(&push_prog.stderr);
+    let prog_records: Vec<serde_json::Value> = push_prog_stderr
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["type"] == "progress")
+        .collect();
+    assert!(
+        !prog_records.is_empty(),
+        "expected progress JSON records on fresh Push, stderr:\n{push_prog_stderr}"
+    );
+    let final_prog = prog_records.last().unwrap();
+    assert_eq!(final_prog["scanned_bytes"].as_u64().unwrap(), 1_500_000);
+    assert_eq!(
+        final_prog["done_bytes"].as_u64().unwrap(),
+        1_500_000,
+        "fresh Push progress must reflect transferred bytes from daemon, got: {final_prog}"
+    );
+    assert_eq!(final_prog["transferred_files"].as_u64().unwrap(), 1);
+    assert_eq!(fs::read(mod_rw.join("prog_dst/stream.bin")).unwrap(), prog_payload);
 
     // 8. Pull with --dry-run and --delete into local_pull
     fs::write(local_pull.join("local_extra.txt"), b"x").unwrap();

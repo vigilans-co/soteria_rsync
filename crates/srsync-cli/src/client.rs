@@ -619,6 +619,19 @@ pub async fn run_sync(
         loop {
             tokio::select! {
                 biased;
+                _ = rep_stop.cancelled() => {
+                    while let Ok(ev) = event_rx.try_recv() {
+                        let p = prog_task_p.lock().await;
+                        p.suspend(|| verb_task_v.print_event(&ev));
+                    }
+                    let mut p = prog_task_p.lock().await;
+                    p.tick_final(&cnt_task);
+                    break;
+                }
+                _ = interval.tick() => {
+                    let mut p = prog_task_p.lock().await;
+                    p.tick_counters(&cnt_task);
+                }
                 maybe_ev = event_rx.recv() => {
                     match maybe_ev {
                         Some(ev) => {
@@ -627,17 +640,6 @@ pub async fn run_sync(
                         }
                         None => break,
                     }
-                }
-                _ = interval.tick() => {
-                    let mut p = prog_task_p.lock().await;
-                    p.tick_counters(&cnt_task);
-                }
-                _ = rep_stop.cancelled() => {
-                    while let Ok(ev) = event_rx.try_recv() {
-                        let p = prog_task_p.lock().await;
-                        p.suspend(|| verb_task_v.print_event(&ev));
-                    }
-                    break;
                 }
             }
         }
@@ -999,7 +1001,7 @@ async fn run_remote_once(
                 if let Ok(mut r) = ev_link.accept_uni().await {
                     let mut kb = [0u8; 1];
                     if r.read_exact(&mut kb).await.is_ok() && kb[0] == stream_kind::EVENTS {
-                        drain_remote_events(&mut r, &ev_sink).await;
+                        drain_remote_events(&mut r, &ev_sink, true).await;
                     }
                 }
             });
@@ -1021,10 +1023,11 @@ async fn run_remote_once(
                 },
                 location: "local".into(),
             };
-            let sender_handle = tokio::spawn(run_sender(ctx, src_specs));
+            let mut sender_handle = tokio::spawn(run_sender(ctx, src_specs));
 
-            // Wait for server receiver's Control::Finished or Abort, or client cancellation.
-            let recv_stats = match tokio::select! {
+            // Wait for server receiver's Control::Finished or Abort, early sender failure, or client cancellation.
+            let mut early_send_res = None;
+            let ctrl_msg = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
                     link.close(crate::exit::EXIT_INTERRUPTED as u32, "interrupted");
@@ -1032,30 +1035,57 @@ async fn run_remote_once(
                     let _ = tokio::time::timeout(Duration::from_millis(500), sender_handle).await;
                     return Err(CliError::new(crate::exit::EXIT_INTERRUPTED, "interrupted"));
                 }
+                res = &mut sender_handle => {
+                    match res {
+                        Ok(Ok(st)) => {
+                            early_send_res = Some(Ok(Ok(st)));
+                            read_frame_async::<_, Control>(&mut ctrl_r, &mut scratch)
+                                .await
+                                .map_err(|e| map_control_io_err(e, pub_line))?
+                        }
+                        other => {
+                            cancel.cancel();
+                            ev_task.abort();
+                            link.close(1, "sender error");
+                            return match other {
+                                Ok(Err(e)) => Err(map_engine_error(e, Some(pub_line))),
+                                Err(e) => Err(CliError::new(crate::exit::EXIT_PROTOCOL, e.to_string())),
+                                Ok(Ok(_)) => unreachable!(),
+                            };
+                        }
+                    }
+                }
                 res = read_frame_async::<_, Control>(&mut ctrl_r, &mut scratch) => {
                     res.map_err(|e| map_control_io_err(e, pub_line))?
                 }
-            } {
+            };
+            let recv_stats = match ctrl_msg {
                 Some(Control::Finished(st)) => {
                     finish.cancel();
                     *st
                 }
                 Some(Control::Abort(ab)) => {
                     cancel.cancel();
-                    let _ = sender_handle.await;
+                    if early_send_res.is_none() {
+                        let _ = sender_handle.await;
+                    }
                     return Err(CliError::new(map_abort_code(ab.code), ab.message));
                 }
                 _ => {
                     cancel.cancel();
-                    let _ = sender_handle.await;
+                    if early_send_res.is_none() {
+                        let _ = sender_handle.await;
+                    }
                     return Err(CliError::new(EXIT_NET, "unexpected EOF on control stream"));
                 }
             };
 
-            let send_stats = sender_handle
-                .await
-                .map_err(|e| CliError::new(crate::exit::EXIT_PROTOCOL, e.to_string()))?
-                .map_err(|e| map_engine_error(e, Some(pub_line)))?;
+            let send_stats = match early_send_res {
+                Some(r) => r,
+                None => sender_handle.await,
+            }
+            .map_err(|e| CliError::new(crate::exit::EXIT_PROTOCOL, e.to_string()))?
+            .map_err(|e| map_engine_error(e, Some(pub_line)))?;
             let _ = write_frame_async(&mut ctrl_w, &Control::FinishedAck(Box::new(send_stats.clone())))
                 .await;
             let _ = ctrl_w.shutdown().await;
@@ -1106,7 +1136,7 @@ async fn run_remote_once(
                             got_events = true;
                             let sink_c = ev_sink.clone();
                             tokio::spawn(async move {
-                                drain_remote_events(&mut r, &sink_c).await;
+                                drain_remote_events(&mut r, &sink_c, false).await;
                             });
                         }
                         _ => {}
@@ -1175,24 +1205,13 @@ async fn run_remote_once(
     }
 }
 
-async fn drain_remote_events(r: &mut BoxRead, sink: &EventSink) {
+async fn drain_remote_events(r: &mut BoxRead, sink: &EventSink, remote_is_receiver: bool) {
     let mut scratch = Vec::new();
     while let Ok(Some(frame)) = read_frame_async::<_, EventFrame>(r, &mut scratch).await {
         match frame {
             EventFrame::Event(ev) => sink.emit(ev),
             EventFrame::Progress(snap) => {
-                // Merge receiver-side progress counters reported by the daemon (used on Push).
-                let c = &sink.counters;
-                c.up_to_date_files
-                    .fetch_max(snap.up_to_date_files, Ordering::Relaxed);
-                c.up_to_date_bytes
-                    .fetch_max(snap.up_to_date_bytes, Ordering::Relaxed);
-                c.transferred_files
-                    .fetch_max(snap.transferred_files, Ordering::Relaxed);
-                c.transferred_bytes
-                    .fetch_max(snap.transferred_bytes, Ordering::Relaxed);
-                c.deleted.fetch_max(snap.deleted, Ordering::Relaxed);
-                c.errors.fetch_max(snap.errors, Ordering::Relaxed);
+                sink.counters.merge_remote_progress(snap, remote_is_receiver);
             }
             EventFrame::Log { .. } => {}
             EventFrame::End => break,

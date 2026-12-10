@@ -128,6 +128,13 @@ impl ProgressReporter {
         self.tick_snapshot(&counters.snapshot());
     }
 
+    /// Emit one final summary line for log-oriented modes (`plain` / `json`, §11.2).
+    pub fn tick_final(&mut self, counters: &Arc<Counters>) {
+        if matches!(self.mode, ProgressMode::Plain | ProgressMode::Json) {
+            self.tick_snapshot(&counters.snapshot());
+        }
+    }
+
     pub fn tick_snapshot(&mut self, snap: &ProgressSnapshot) {
         if self.mode == ProgressMode::Off || self.paused {
             return;

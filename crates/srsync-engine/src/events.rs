@@ -24,6 +24,7 @@ pub struct Counters {
     pub errors: AtomicU64,
     pub dropped_events: AtomicU64,
     active: Mutex<HashMap<u64, ActiveTransfer>>,
+    remote_active: Mutex<Vec<ActiveTransfer>>,
     next_active_id: AtomicU64,
 }
 
@@ -66,12 +67,53 @@ impl Counters {
         }
     }
 
+    /// Merge a remote `ProgressSnapshot` received over the daemon `EVENTS` stream (§11.1).
+    ///
+    /// - When `remote_is_receiver` is true (Push), the remote side owns receiver-role counters
+    ///   and active transfer tracking while the local side owns scan counters.
+    /// - When `remote_is_receiver` is false (Pull), the remote side owns scan counters while
+    ///   the local side owns receiver-role counters and active transfers.
+    pub fn merge_remote_progress(&self, snap: ProgressSnapshot, remote_is_receiver: bool) {
+        if remote_is_receiver {
+            self.examined_entries
+                .fetch_max(snap.examined_entries, Ordering::Relaxed);
+            self.up_to_date_files
+                .fetch_max(snap.up_to_date_files, Ordering::Relaxed);
+            self.up_to_date_bytes
+                .fetch_max(snap.up_to_date_bytes, Ordering::Relaxed);
+            self.transferred_files
+                .fetch_max(snap.transferred_files, Ordering::Relaxed);
+            self.transferred_bytes
+                .fetch_max(snap.transferred_bytes, Ordering::Relaxed);
+            self.matched_bytes
+                .fetch_max(snap.matched_bytes, Ordering::Relaxed);
+            self.literal_bytes
+                .fetch_max(snap.literal_bytes, Ordering::Relaxed);
+            self.deleted.fetch_max(snap.deleted, Ordering::Relaxed);
+            self.warnings.fetch_max(snap.warnings, Ordering::Relaxed);
+            self.errors.fetch_max(snap.errors, Ordering::Relaxed);
+            if let Ok(mut g) = self.remote_active.lock() {
+                *g = snap.active;
+            }
+        } else {
+            self.scanned_entries
+                .fetch_max(snap.scanned_entries, Ordering::Relaxed);
+            self.scanned_bytes
+                .fetch_max(snap.scanned_bytes, Ordering::Relaxed);
+            self.warnings.fetch_max(snap.warnings, Ordering::Relaxed);
+            self.errors.fetch_max(snap.errors, Ordering::Relaxed);
+        }
+    }
+
     pub fn snapshot(&self) -> ProgressSnapshot {
         let mut active: Vec<ActiveTransfer> = self
             .active
             .lock()
             .map(|g| g.values().cloned().collect())
             .unwrap_or_default();
+        if let Ok(rg) = self.remote_active.lock() {
+            active.extend(rg.iter().cloned());
+        }
         active.sort_by_key(|a| std::cmp::Reverse(a.size));
         active.truncate(4);
         ProgressSnapshot {
