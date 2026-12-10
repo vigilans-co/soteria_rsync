@@ -60,15 +60,16 @@ pub struct ProgressReporter {
     last_bytes: u64,
     last_tick: Instant,
     ema_bps: f64,
+    paused: bool,
 }
 
 impl ProgressReporter {
     pub fn new(mode: ProgressMode) -> Self {
         let (multi, overall, active_bars) = if mode == ProgressMode::Bar {
             let mp = MultiProgress::new();
-            let pb = mp.add(ProgressBar::new(0));
+            let pb = mp.add(ProgressBar::new(1));
             let style = ProgressStyle::with_template(
-                "{spinner:.cyan} [{elapsed_precise}] [{wide_bar:.green/dim}] {percent:>3}%  {msg}",
+                "{spinner:.cyan} [{elapsed_precise}] [{bar:30.green/dim}] {percent:>3}%  {msg}",
             )
             .unwrap_or_else(|_| ProgressStyle::default_bar())
             .progress_chars("=> ");
@@ -96,6 +97,26 @@ impl ProgressReporter {
             last_bytes: 0,
             last_tick: now,
             ema_bps: 0.0,
+            paused: false,
+        }
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        if self.paused == paused {
+            return;
+        }
+        self.paused = paused;
+        if paused {
+            if let Some(mp) = &self.multi {
+                let _ = mp.clear();
+            }
+        } else {
+            let now = Instant::now();
+            self.started = now;
+            self.last_tick = now;
+            if let Some(pb) = &self.overall {
+                pb.reset_elapsed();
+            }
         }
     }
 
@@ -108,7 +129,7 @@ impl ProgressReporter {
     }
 
     pub fn tick_snapshot(&mut self, snap: &ProgressSnapshot) {
-        if self.mode == ProgressMode::Off {
+        if self.mode == ProgressMode::Off || self.paused {
             return;
         }
         let now = Instant::now();
@@ -133,8 +154,20 @@ impl ProgressReporter {
                     if snap.scanned_bytes > 0 {
                         pb.set_length(snap.scanned_bytes);
                         pb.set_position(done_logical.min(snap.scanned_bytes));
+                    } else if snap.scan_done {
+                        pb.set_length(1);
+                        pb.set_position(1);
+                    } else {
+                        pb.set_length(1);
+                        pb.set_position(0);
                     }
-                    let scan_tag = if snap.scan_done { "" } else { " (scanning…)" };
+                    let scan_tag = if snap.scan_done {
+                        String::new()
+                    } else if snap.scanned_entries > 0 {
+                        format!(" (scanning: {} entries…)", snap.scanned_entries)
+                    } else {
+                        " (scanning…)".to_string()
+                    };
                     let msg = format!(
                         "{}/{}  {}  files:{}{}",
                         fmt_bytes(done_logical),

@@ -394,11 +394,33 @@ fn resolve_local_dest_spec(
     })
 }
 
+async fn read_stdin_line_cancellable(cancel: &CancellationToken) -> Result<String, CliError> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let res = io::stdin().read_line(&mut line).map(|_| line);
+        let _ = tx.send(res);
+    });
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            eprintln!();
+            Err(CliError::new(crate::exit::EXIT_INTERRUPTED, "interrupted"))
+        }
+        res = rx => match res {
+            Ok(Ok(line)) => Ok(line),
+            _ => Ok(String::new()),
+        },
+    }
+}
+
 async fn connect_authenticated(
     host: &str,
     params: &ResolvedNetParams,
     id: &Identity,
     pub_line: &str,
+    cancel: &CancellationToken,
+    progress: Option<&Arc<Mutex<ProgressReporter>>>,
 ) -> Result<(srsync_net::ConnectedPeer, Arc<QuicLink>), CliError> {
     let hp = format_host_port(host, params.port);
     let known = KnownHosts::load_file(&params.known_hosts_path)
@@ -419,7 +441,7 @@ async fn connect_authenticated(
         ..TransportTuning::default()
     };
 
-    let peer = resolve_and_connect(
+    let mut peer = resolve_and_connect(
         host,
         params.port,
         params.family,
@@ -435,12 +457,23 @@ async fn connect_authenticated(
     if !trust.is_pinned() {
         let (fp, alg) = (peer.peer_fingerprint, peer.peer_algorithm);
         if io::stdin().is_terminal() && io::stderr().is_terminal() {
+            if let Some(p) = progress {
+                p.lock().await.set_paused(true);
+            }
             eprintln!("The authenticity of host '{hp}' can't be established.");
             eprintln!("Server {} key fingerprint is {fp}", alg.cli_name());
             eprint!("Are you sure you want to continue connecting (yes/no)? ");
             let _ = io::stderr().flush();
-            let mut answer = String::new();
-            let _ = io::stdin().read_line(&mut answer);
+            let answer = match read_stdin_line_cancellable(cancel).await {
+                Ok(a) => a,
+                Err(e) => {
+                    peer.connection.close(
+                        (crate::exit::EXIT_INTERRUPTED as u32).into(),
+                        b"interrupted",
+                    );
+                    return Err(e);
+                }
+            };
             if answer.trim().eq_ignore_ascii_case("yes") {
                 KnownHosts::trust_in_file(&params.known_hosts_path, &hp, alg, fp)
                     .map_err(|e| map_net_error(e, Some(pub_line)))?;
@@ -448,6 +481,22 @@ async fn connect_authenticated(
                     "Permanently added '{hp}' to {}",
                     params.known_hosts_path.display()
                 );
+                // If the daemon's HELLO_DEADLINE elapsed while waiting for user input,
+                // transparently reconnect using the newly pinned host key.
+                if peer.connection.close_reason().is_some() {
+                    let pinned = Arc::new(HostTrust::pinned_entries(vec![(alg, fp)]));
+                    peer = resolve_and_connect(
+                        host,
+                        params.port,
+                        params.family,
+                        id,
+                        pinned,
+                        &tuning,
+                        params.connect_timeout,
+                    )
+                    .await
+                    .map_err(|e| map_net_error(e, Some(pub_line)))?;
+                }
             } else {
                 peer.connection.close(5u32.into(), b"tofu declined");
                 return Err(CliError::auth("host key verification cancelled by user"));
@@ -606,6 +655,7 @@ pub async fn run_sync(
             module,
             dest,
         } => {
+            progress.lock().await.set_paused(true);
             run_remote_with_retries(
                 &args,
                 &client_cfg,
@@ -614,6 +664,7 @@ pub async fn run_sync(
                 &options,
                 event_sink,
                 cancel,
+                &progress,
                 RemoteOp::Push {
                     sources,
                     module,
@@ -629,6 +680,7 @@ pub async fn run_sync(
             sources,
             dest,
         } => {
+            progress.lock().await.set_paused(true);
             run_remote_with_retries(
                 &args,
                 &client_cfg,
@@ -637,6 +689,7 @@ pub async fn run_sync(
                 &options,
                 event_sink,
                 cancel,
+                &progress,
                 RemoteOp::Pull {
                     module,
                     sources,
@@ -762,6 +815,7 @@ async fn run_remote_with_retries(
     options: &Arc<SessionOptions>,
     event_sink: EventSink,
     cancel: CancellationToken,
+    progress: &Arc<Mutex<ProgressReporter>>,
     op: RemoteOp,
 ) -> Result<SyncRunOutput, CliError> {
     let params = resolve_net_params(
@@ -800,6 +854,7 @@ async fn run_remote_with_retries(
             options,
             &event_sink,
             &cancel,
+            progress,
             &op,
         )
         .await;
@@ -837,9 +892,17 @@ async fn run_remote_once(
     options: &Arc<SessionOptions>,
     event_sink: &EventSink,
     cancel: &CancellationToken,
+    progress: &Arc<Mutex<ProgressReporter>>,
     op: &RemoteOp,
 ) -> Result<SyncRunOutput, CliError> {
-    let (peer, link) = connect_authenticated(host, params, identity, pub_line).await?;
+    let (peer, link) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            return Err(CliError::new(crate::exit::EXIT_INTERRUPTED, "interrupted"));
+        }
+        res = connect_authenticated(host, params, identity, pub_line, cancel, Some(progress)) => res?,
+    };
+    progress.lock().await.set_paused(false);
     let rtt_ms = peer.connection.rtt().as_millis() as u64;
     event_sink.emit(Event::Connected(Box::new(ConnInfo {
         peer_addr: peer.remote_addr.to_string(),
@@ -850,10 +913,14 @@ async fn run_remote_once(
         rtt_ms,
     })));
 
-    let (mut ctrl_w, mut ctrl_r) = link
-        .open_bi()
-        .await
-        .map_err(|e| map_control_io_err(e, pub_line))?;
+    let (mut ctrl_w, mut ctrl_r) = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            link.close(crate::exit::EXIT_INTERRUPTED as u32, "interrupted");
+            return Err(CliError::new(crate::exit::EXIT_INTERRUPTED, "interrupted"));
+        }
+        res = link.open_bi() => res.map_err(|e| map_control_io_err(e, pub_line))?,
+    };
     ctrl_w
         .write_all(&[stream_kind::CONTROL])
         .await
@@ -884,10 +951,16 @@ async fn run_remote_once(
         .map_err(|e| map_control_io_err(e, pub_line))?;
 
     let mut scratch = Vec::new();
-    let ack = match read_frame_async::<_, Control>(&mut ctrl_r, &mut scratch)
-        .await
-        .map_err(|e| map_control_io_err(e, pub_line))?
-    {
+    let ack = match tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            link.close(crate::exit::EXIT_INTERRUPTED as u32, "interrupted");
+            return Err(CliError::new(crate::exit::EXIT_INTERRUPTED, "interrupted"));
+        }
+        res = read_frame_async::<_, Control>(&mut ctrl_r, &mut scratch) => {
+            res.map_err(|e| map_control_io_err(e, pub_line))?
+        }
+    } {
         Some(Control::HelloAck(a)) => a,
         Some(Control::Abort(ab)) => {
             return Err(CliError::new(map_abort_code(ab.code), ab.message));
@@ -950,11 +1023,19 @@ async fn run_remote_once(
             };
             let sender_handle = tokio::spawn(run_sender(ctx, src_specs));
 
-            // Wait for server receiver's Control::Finished or Abort.
-            let recv_stats = match read_frame_async::<_, Control>(&mut ctrl_r, &mut scratch)
-                .await
-                .map_err(|e| map_control_io_err(e, pub_line))?
-            {
+            // Wait for server receiver's Control::Finished or Abort, or client cancellation.
+            let recv_stats = match tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    link.close(crate::exit::EXIT_INTERRUPTED as u32, "interrupted");
+                    ev_task.abort();
+                    let _ = tokio::time::timeout(Duration::from_millis(500), sender_handle).await;
+                    return Err(CliError::new(crate::exit::EXIT_INTERRUPTED, "interrupted"));
+                }
+                res = read_frame_async::<_, Control>(&mut ctrl_r, &mut scratch) => {
+                    res.map_err(|e| map_control_io_err(e, pub_line))?
+                }
+            } {
                 Some(Control::Finished(st)) => {
                     finish.cancel();
                     *st
@@ -1050,9 +1131,16 @@ async fn run_remote_once(
                 location: "local".into(),
             };
 
-            let recv_stats = run_receiver(ctx, dst_spec)
-                .await
-                .map_err(|e| map_engine_error(e, Some(pub_line)))?;
+            let recv_stats = match run_receiver(ctx, dst_spec).await {
+                Ok(s) => s,
+                Err(e) => {
+                    demux_task.abort();
+                    if matches!(e, srsync_engine::EngineError::Cancelled) {
+                        link.close(crate::exit::EXIT_INTERRUPTED as u32, "interrupted");
+                    }
+                    return Err(map_engine_error(e, Some(pub_line)));
+                }
+            };
             let max_del = stats_c.max_delete_exceeded.load(Ordering::Relaxed);
             let vanished = stats_c.vanished.load(Ordering::Relaxed);
 
@@ -1061,10 +1149,17 @@ async fn run_remote_once(
                 .map_err(|e| map_control_io_err(e, pub_line))?;
             let _ = ctrl_w.shutdown().await;
 
-            let send_stats = match read_frame_async::<_, Control>(&mut ctrl_r, &mut scratch)
-                .await
-                .map_err(|e| map_control_io_err(e, pub_line))?
-            {
+            let send_stats = match tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    demux_task.abort();
+                    link.close(crate::exit::EXIT_INTERRUPTED as u32, "interrupted");
+                    return Err(CliError::new(crate::exit::EXIT_INTERRUPTED, "interrupted"));
+                }
+                res = read_frame_async::<_, Control>(&mut ctrl_r, &mut scratch) => {
+                    res.map_err(|e| map_control_io_err(e, pub_line))?
+                }
+            } {
                 Some(Control::FinishedAck(st)) => *st,
                 Some(Control::Abort(ab)) => {
                     return Err(CliError::new(map_abort_code(ab.code), ab.message));
@@ -1085,7 +1180,21 @@ async fn drain_remote_events(r: &mut BoxRead, sink: &EventSink) {
     while let Ok(Some(frame)) = read_frame_async::<_, EventFrame>(r, &mut scratch).await {
         match frame {
             EventFrame::Event(ev) => sink.emit(ev),
-            EventFrame::Progress(_) | EventFrame::Log { .. } => {}
+            EventFrame::Progress(snap) => {
+                // Merge receiver-side progress counters reported by the daemon (used on Push).
+                let c = &sink.counters;
+                c.up_to_date_files
+                    .fetch_max(snap.up_to_date_files, Ordering::Relaxed);
+                c.up_to_date_bytes
+                    .fetch_max(snap.up_to_date_bytes, Ordering::Relaxed);
+                c.transferred_files
+                    .fetch_max(snap.transferred_files, Ordering::Relaxed);
+                c.transferred_bytes
+                    .fetch_max(snap.transferred_bytes, Ordering::Relaxed);
+                c.deleted.fetch_max(snap.deleted, Ordering::Relaxed);
+                c.errors.fetch_max(snap.errors, Ordering::Relaxed);
+            }
+            EventFrame::Log { .. } => {}
             EventFrame::End => break,
         }
     }
@@ -1191,7 +1300,10 @@ pub async fn run_ls(args: LsArgs) -> Result<(), CliError> {
         .unwrap_or_else(srsync_net::default_key_name);
     let pub_line = identity.public_line(&key_name);
 
-    let (_peer, link) = connect_authenticated(&target.host, &params, &identity, &pub_line).await?;
+    let ls_cancel = CancellationToken::new();
+    let (_peer, link) =
+        connect_authenticated(&target.host, &params, &identity, &pub_line, &ls_cancel, None)
+            .await?;
     let (mut ctrl_w, mut ctrl_r) = link
         .open_bi()
         .await

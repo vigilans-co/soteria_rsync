@@ -550,24 +550,52 @@ async fn handle_connection(
                             trailing_slash: rp.trailing_slash,
                         })
                         .collect();
-                    let sender_handle = tokio::spawn(run_sender(ctx, sources));
+                    let mut sender_handle = tokio::spawn(run_sender(ctx, sources));
 
-                    // Wait for client's Control::Finished or Abort on control stream.
+                    // Concurrently wait for client's Control::Finished/Abort AND monitor sender_handle
+                    // so an early sender error aborts the session instead of hanging.
                     let mut peer_aborted = false;
-                    match read_frame_async::<_, Control>(&mut ctrl_r, &mut scratch).await {
-                        Ok(Some(Control::Finished(_))) => {
-                            finish.cancel();
+                    let mut sender_res = None;
+                    tokio::select! {
+                        biased;
+                        res = &mut sender_handle => {
+                            match res {
+                                Ok(Ok(st)) => {
+                                    sender_res = Some(Ok(Ok(st)));
+                                    match read_frame_async::<_, Control>(&mut ctrl_r, &mut scratch).await {
+                                        Ok(Some(Control::Finished(_))) => {}
+                                        Ok(Some(Control::Abort(_))) | Ok(None) | Err(_) => {
+                                            peer_aborted = true;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                other => {
+                                    sender_res = Some(other);
+                                }
+                            }
                         }
-                        Ok(Some(Control::Abort(_))) | Ok(None) | Err(_) => {
-                            peer_aborted = true;
-                            cancel.cancel();
-                        }
-                        _ => {
-                            finish.cancel();
+                        ctrl = read_frame_async::<_, Control>(&mut ctrl_r, &mut scratch) => {
+                            match ctrl {
+                                Ok(Some(Control::Finished(_))) => {
+                                    finish.cancel();
+                                }
+                                Ok(Some(Control::Abort(_))) | Ok(None) | Err(_) => {
+                                    peer_aborted = true;
+                                    cancel.cancel();
+                                }
+                                _ => {
+                                    finish.cancel();
+                                }
+                            }
                         }
                     }
 
-                    match sender_handle.await {
+                    let final_sender_res = match sender_res {
+                        Some(r) => r,
+                        None => sender_handle.await,
+                    };
+                    match final_sender_res {
                         Ok(Ok(send_stats)) if !peer_aborted => {
                             let _ = write_frame_async(
                                 &mut ctrl_w,
@@ -581,6 +609,16 @@ async fn handle_connection(
                                 &Control::Abort(Abort {
                                     code: AbortCode::Io,
                                     message: e.to_string(),
+                                }),
+                            )
+                            .await;
+                        }
+                        Err(e) if !peer_aborted => {
+                            let _ = write_frame_async(
+                                &mut ctrl_w,
+                                &Control::Abort(Abort {
+                                    code: AbortCode::Internal,
+                                    message: format!("sender task panicked: {e}"),
                                 }),
                             )
                             .await;

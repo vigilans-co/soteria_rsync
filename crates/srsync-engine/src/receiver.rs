@@ -432,7 +432,11 @@ pub async fn run_receiver(
     });
 
     // Read Begin frame first.
-    let begin_root = match frame_rx.recv().await {
+    let begin_root = match tokio::select! {
+        biased;
+        _ = ctx.cancel.cancelled() => return Err(EngineError::Cancelled),
+        res = frame_rx.recv() => res,
+    } {
         Some(Ok(ListFrame::Begin { root })) => root,
         Some(Ok(_)) => return Err(EngineError::Protocol("first list frame must be Begin".into())),
         Some(Err(e)) => return Err(e),
@@ -459,7 +463,12 @@ pub async fn run_receiver(
             let mut root_entries_count = 0usize;
             let mut single_non_dir = false;
             loop {
-                let Some(item) = frame_rx.recv().await else {
+                let next = tokio::select! {
+                    biased;
+                    _ = ctx.cancel.cancelled() => return Err(EngineError::Cancelled),
+                    res = frame_rx.recv() => res,
+                };
+                let Some(item) = next else {
                     return Err(EngineError::Protocol("unexpected EOF before End".into()));
                 };
                 let frame = item?;
@@ -568,7 +577,11 @@ pub async fn run_receiver(
         let next_frame = if let Some(f) = deferred_frames.pop_front() {
             Some(Ok(f))
         } else {
-            frame_rx.recv().await
+            tokio::select! {
+                biased;
+                _ = ctx.cancel.cancelled() => return Err(EngineError::Cancelled),
+                res = frame_rx.recv() => res,
+            }
         };
         let Some(item) = next_frame else {
             break;
@@ -610,8 +623,26 @@ pub async fn run_receiver(
                     let dir_id = dl.dir;
                     let is_last = dl.last;
                     let acc = partial_dir_entries.entry(dir_id).or_default();
+                    let mut batch_entries = 0u64;
+                    let mut batch_bytes = 0u64;
                     for (i, e) in dl.entries.into_iter().enumerate() {
+                        batch_entries += 1;
+                        if e.kind == EntryKind::File {
+                            batch_bytes = batch_bytes.saturating_add(e.size);
+                        }
                         acc.push((FileId(dl.first.0 + i as u64), e));
+                    }
+                    if batch_entries > 0 {
+                        ctx.events
+                            .counters
+                            .scanned_entries
+                            .fetch_add(batch_entries, Ordering::Relaxed);
+                    }
+                    if batch_bytes > 0 {
+                        ctx.events
+                            .counters
+                            .scanned_bytes
+                            .fetch_add(batch_bytes, Ordering::Relaxed);
                     }
                     if !is_last {
                         continue;

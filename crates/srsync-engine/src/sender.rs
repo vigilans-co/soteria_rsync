@@ -1,10 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::AsFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel as cb;
 use srsync_delta::{BasisIndex, DeltaOpRef, compute_delta_borrowed};
@@ -176,7 +176,7 @@ impl FileTable {
 struct WalkJob {
     dir_id: FileId,
     source_root: u32,
-    fd: OwnedFd,
+    components: Vec<Vec<u8>>,
     rel_prefix: Vec<u8>,
     depth: usize,
     root_dev: u64,
@@ -277,10 +277,12 @@ pub async fn run_sender(
     let walk_table = file_table.clone();
     let walk_filters = filters.clone();
     let walk_meter = scan_meter.clone();
+    let walk_root_bases = file_table.root_bases.clone();
     let walk_handle = tokio::task::spawn_blocking(move || {
         run_walk_and_encode(
             walk_ctx,
             sources,
+            walk_root_bases,
             walk_table,
             walk_filters,
             walk_meter,
@@ -407,9 +409,11 @@ enum ListOutItem {
     Frame(ListFrame),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_walk_and_encode(
     ctx: SessionCtx,
     sources: Vec<SourceSpec>,
+    root_bases: Vec<Vec<Vec<u8>>>,
     file_table: Arc<FileTable>,
     filters: Arc<FilterSet>,
     scan_meter: Arc<StageMeter>,
@@ -425,24 +429,35 @@ fn run_walk_and_encode(
         .name("srsync-list-enc".into())
         .spawn(move || -> io::Result<()> {
             let cw = ChannelWriter::new(list_slab_tx, PUMP_SLAB);
+            const FLUSH_INTERVAL: Duration = Duration::from_millis(200);
             if use_zstd {
                 let mut enc = zstd::stream::write::Encoder::new(cw, 1)?;
-                for item in frame_rx {
+                let mut last_flush = Instant::now();
+                for item in &frame_rx {
                     if cancel_enc.load(Ordering::Relaxed) {
                         break;
                     }
                     let ListOutItem::Frame(frame) = item;
                     write_frame(&mut enc, &frame)?;
+                    if last_flush.elapsed() >= FLUSH_INTERVAL {
+                        enc.flush()?;
+                        last_flush = Instant::now();
+                    }
                 }
                 enc.finish()?.flush()?;
             } else {
                 let mut w = cw;
-                for item in frame_rx {
+                let mut last_flush = Instant::now();
+                for item in &frame_rx {
                     if cancel_enc.load(Ordering::Relaxed) {
                         break;
                     }
                     let ListOutItem::Frame(frame) = item;
                     write_frame(&mut w, &frame)?;
+                    if last_flush.elapsed() >= FLUSH_INTERVAL {
+                        w.flush()?;
+                        last_flush = Instant::now();
+                    }
                 }
                 w.flush()?;
             }
@@ -460,8 +475,7 @@ fn run_walk_and_encode(
     // Resolve all sources at the virtual root FileId(0).
     let single_source = sources.len() == 1;
     let mut root_entry_meta: Option<Entry> = None;
-    let mut root_entries_by_name: HashMap<Vec<u8>, (u32, Entry, Option<OwnedFd>, u64)> =
-        HashMap::new();
+    let mut root_entries_by_name: HashMap<Vec<u8>, (u32, Entry, bool, u64)> = HashMap::new();
     let mut sub_jobs: Vec<WalkJob> = Vec::new();
 
     for (src_idx, spec) in sources.iter().enumerate() {
@@ -560,7 +574,7 @@ fn run_walk_and_encode(
                             ctx.stats.scan_excluded.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
-                        let fd = open_dir_at(parent.as_fd(), &name).ok();
+                        let can_recurse = ctx.options.recursive;
                         let entry = Entry {
                             name: name.clone(),
                             kind: EntryKind::Dir,
@@ -571,19 +585,13 @@ fn run_walk_and_encode(
                             gid: st.gid,
                             extra: None,
                         };
-                        // For non-trailing-slash dir, strip the last component from root_bases
-                        // by letting FileTable use `parent`? Notice root_bases already includes
-                        // `spec.path` (which ends with `name`), so we must be careful!
-                        // Wait: if spec.path = "dir" and trailing_slash = false, FileTable's
-                        // root_bases[src_idx] would have ["dir"], and then adding `name` ("dir")
-                        // would duplicate it! Let's fix that by using a special base in FileTable.
                         insert_root_entry(
                             &ctx,
                             &mut root_entries_by_name,
                             name,
                             src_idx as u32,
                             entry,
-                            fd,
+                            can_recurse,
                             st.dev,
                         );
                     }
@@ -638,7 +646,7 @@ fn run_walk_and_encode(
                             name,
                             src_idx as u32,
                             entry,
-                            None,
+                            false,
                             st.dev,
                         );
                     }
@@ -659,10 +667,10 @@ fn run_walk_and_encode(
     }
 
     // Sort root entries by name bytes and emit root DirListing(s).
-    type RootItem = (Vec<u8>, u32, Entry, Option<OwnedFd>, u64);
+    type RootItem = (Vec<u8>, u32, Entry, bool, u64);
     let mut sorted_root: Vec<RootItem> = root_entries_by_name
         .into_iter()
-        .map(|(k, (sidx, e, fd, dev))| (k, sidx, e, fd, dev))
+        .map(|(k, (sidx, e, recurse, dev))| (k, sidx, e, recurse, dev))
         .collect();
     sorted_root.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -688,7 +696,7 @@ fn run_walk_and_encode(
             let first_id = state.alloc_ids(chunk_len);
             let mut entries = Vec::with_capacity(chunk_len);
 
-            for (offset, (_, sidx, entry, opt_fd, root_dev)) in
+            for (offset, (_, sidx, entry, recurse, root_dev)) in
                 sorted_root[idx..end].iter_mut().enumerate()
             {
                 let fid = FileId(first_id.0 + offset as u64);
@@ -697,13 +705,13 @@ fn run_walk_and_encode(
                 scan_meter.inc_items(1);
                 if entry.kind == EntryKind::Dir {
                     file_table.register_dir(fid, Some(FileId(0)), entry.name.clone());
-                    if ctx.options.recursive
-                        && let Some(fd) = opt_fd.take()
-                    {
+                    if ctx.options.recursive && *recurse {
+                        let mut components = root_bases[*sidx as usize].clone();
+                        components.push(entry.name.clone());
                         sub_jobs.push(WalkJob {
                             dir_id: fid,
                             source_root: *sidx,
-                            fd,
+                            components,
                             rel_prefix: entry.name.clone(),
                             depth: 1,
                             root_dev: *root_dev,
@@ -761,7 +769,30 @@ fn run_walk_and_encode(
                 continue;
             }
             raw_buf.clear();
-            if let Err(e) = ctx.fs.read_dir(job.fd.as_fd(), &mut raw_buf) {
+            let comp_refs: Vec<&[u8]> = job.components.iter().map(Vec::as_slice).collect();
+            let dir_fd = match sources[job.source_root as usize]
+                .root
+                .open_dir(&comp_refs, None)
+            {
+                Ok(fd) => fd,
+                Err(e) => {
+                    state.io_errors.fetch_add(1, Ordering::Relaxed);
+                    ctx.stats.scan_io_errors.fetch_add(1, Ordering::Relaxed);
+                    let _ = metered_tx.send(ListOutItem::Frame(ListFrame::SourceError {
+                        dir: job.dir_id,
+                        name: Vec::new(),
+                        message: e.to_string(),
+                    }));
+                    let _ = metered_tx.send(ListOutItem::Frame(ListFrame::Dir(DirListing {
+                        dir: job.dir_id,
+                        first: state.alloc_ids(0),
+                        entries: Vec::new(),
+                        last: true,
+                    })));
+                    continue;
+                }
+            };
+            if let Err(e) = ctx.fs.read_dir(dir_fd.as_fd(), &mut raw_buf) {
                 state.io_errors.fetch_add(1, Ordering::Relaxed);
                 ctx.stats.scan_io_errors.fetch_add(1, Ordering::Relaxed);
                 let _ = metered_tx.send(ListOutItem::Frame(ListFrame::SourceError {
@@ -805,12 +836,13 @@ fn run_walk_and_encode(
 
             let first_id = state.alloc_ids(raw_kept.len());
             let mut next_children: Vec<WalkJob> = Vec::new();
+            let mut empty_child_dirs: Vec<FileId> = Vec::new();
 
             for (i, raw) in raw_kept.into_iter().enumerate() {
                 let fid = FileId(first_id.0 + i as u64);
                 let extra = build_entry_extra(
                     &ctx,
-                    job.fd.as_fd(),
+                    dir_fd.as_fd(),
                     &raw.name,
                     raw.kind,
                     raw.dev,
@@ -840,48 +872,31 @@ fn run_walk_and_encode(
                     file_table.register_dir(fid, Some(job.dir_id), raw.name.clone());
                     let same_fs = !ctx.options.one_file_system || raw.dev == job.root_dev;
                     if same_fs {
-                        match open_dir_at(job.fd.as_fd(), &raw.name) {
-                            Ok(child_fd) => {
-                                let mut child_rel =
-                                    Vec::with_capacity(job.rel_prefix.len() + 1 + raw.name.len());
-                                if !job.rel_prefix.is_empty() {
-                                    child_rel.extend_from_slice(&job.rel_prefix);
-                                    child_rel.push(b'/');
-                                }
-                                child_rel.extend_from_slice(&raw.name);
-                                next_children.push(WalkJob {
-                                    dir_id: fid,
-                                    source_root: job.source_root,
-                                    fd: child_fd,
-                                    rel_prefix: child_rel,
-                                    depth: job.depth + 1,
-                                    root_dev: job.root_dev,
-                                });
-                            }
-                            Err(e) => {
-                                state.io_errors.fetch_add(1, Ordering::Relaxed);
-                                ctx.stats.scan_io_errors.fetch_add(1, Ordering::Relaxed);
-                                let _ = metered_tx.send(ListOutItem::Frame(
-                                    ListFrame::SourceError {
-                                        dir: job.dir_id,
-                                        name: raw.name,
-                                        message: e.to_string(),
-                                    },
-                                ));
-                            }
+                        let mut child_comps = job.components.clone();
+                        child_comps.push(raw.name.clone());
+                        let mut child_rel =
+                            Vec::with_capacity(job.rel_prefix.len() + 1 + raw.name.len());
+                        if !job.rel_prefix.is_empty() {
+                            child_rel.extend_from_slice(&job.rel_prefix);
+                            child_rel.push(b'/');
                         }
+                        child_rel.extend_from_slice(&raw.name);
+                        next_children.push(WalkJob {
+                            dir_id: fid,
+                            source_root: job.source_root,
+                            components: child_comps,
+                            rel_prefix: child_rel,
+                            depth: job.depth + 1,
+                            root_dev: job.root_dev,
+                        });
                     } else {
-                        // Different filesystem under -x: emit empty listing for it later
-                        let _ = metered_tx.send(ListOutItem::Frame(ListFrame::Dir(DirListing {
-                            dir: fid,
-                            first: state.alloc_ids(0),
-                            entries: Vec::new(),
-                            last: true,
-                        })));
+                        // Different filesystem under -x: emit empty listing AFTER parent listing
+                        empty_child_dirs.push(fid);
                     }
                 }
                 entries.push(entry);
             }
+            drop(dir_fd);
 
             file_table.register_listing(first_id, job.dir_id, job.source_root, &entries);
 
@@ -912,6 +927,16 @@ fn run_walk_and_encode(
                         .map_err(|_| EngineError::Cancelled)?;
                     offset = end;
                 }
+            }
+
+            // Emit empty listings for -x cross-filesystem child dirs AFTER parent listing.
+            for child_fid in empty_child_dirs {
+                let _ = metered_tx.send(ListOutItem::Frame(ListFrame::Dir(DirListing {
+                    dir: child_fid,
+                    first: state.alloc_ids(0),
+                    entries: Vec::new(),
+                    last: true,
+                })));
             }
 
             // Enqueue children ONLY AFTER parent DirListing has been sent!
@@ -950,7 +975,7 @@ fn collect_dir_into_root(
     root_dev: u64,
     filters: &FilterSet,
     state: &SharedWalkState,
-    out: &mut HashMap<Vec<u8>, (u32, Entry, Option<OwnedFd>, u64)>,
+    out: &mut HashMap<Vec<u8>, (u32, Entry, bool, u64)>,
 ) -> Result<(), EngineError> {
     let mut raw_entries = Vec::new();
     ctx.fs
@@ -984,21 +1009,9 @@ fn collect_dir_into_root(
             None,
             state,
         );
-        let opt_fd = if raw.kind == EntryKind::Dir
+        let recurse = raw.kind == EntryKind::Dir
             && ctx.options.recursive
-            && (!ctx.options.one_file_system || raw.dev == root_dev)
-        {
-            match open_dir_at(dir_fd, &raw.name) {
-                Ok(fd) => Some(fd),
-                Err(_) => {
-                    state.io_errors.fetch_add(1, Ordering::Relaxed);
-                    ctx.stats.scan_io_errors.fetch_add(1, Ordering::Relaxed);
-                    None
-                }
-            }
-        } else {
-            None
-        };
+            && (!ctx.options.one_file_system || raw.dev == root_dev);
         let entry = Entry {
             name: raw.name.clone(),
             kind: raw.kind,
@@ -1013,18 +1026,18 @@ fn collect_dir_into_root(
             gid: raw.gid,
             extra,
         };
-        insert_root_entry(ctx, out, raw.name, src_idx, entry, opt_fd, root_dev);
+        insert_root_entry(ctx, out, raw.name, src_idx, entry, recurse, root_dev);
     }
     Ok(())
 }
 
 fn insert_root_entry(
     ctx: &SessionCtx,
-    out: &mut HashMap<Vec<u8>, (u32, Entry, Option<OwnedFd>, u64)>,
+    out: &mut HashMap<Vec<u8>, (u32, Entry, bool, u64)>,
     name: Vec<u8>,
     src_idx: u32,
     entry: Entry,
-    fd: Option<OwnedFd>,
+    recurse: bool,
     root_dev: u64,
 ) {
     if out.contains_key(&name) {
@@ -1039,7 +1052,7 @@ fn insert_root_entry(
             ),
         });
     }
-    out.insert(name, (src_idx, entry, fd, root_dev));
+    out.insert(name, (src_idx, entry, recurse, root_dev));
 }
 
 #[allow(clippy::too_many_arguments)]

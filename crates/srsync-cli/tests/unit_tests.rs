@@ -337,6 +337,9 @@ fn exit_codes_and_reporters() {
     };
     for m in [ProgressMode::Off, ProgressMode::Bar, ProgressMode::Plain, ProgressMode::Json] {
         let mut pr = ProgressReporter::new(m);
+        pr.set_paused(true);
+        pr.tick_snapshot(&snap);
+        pr.set_paused(false);
         pr.tick_snapshot(&snap);
         snap.scan_done = true;
         pr.tick_snapshot(&snap);

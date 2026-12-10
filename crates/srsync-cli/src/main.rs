@@ -111,23 +111,11 @@ fn main() -> ExitCode {
                     let mut sigterm =
                         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
                             .ok();
-                    tokio::select! {
-                        _ = async {
-                            if let Some(ref mut s) = sigint {
-                                s.recv().await;
-                            } else {
-                                std::future::pending::<()>().await;
-                            }
-                        } => {}
-                        _ = async {
-                            if let Some(ref mut s) = sigterm {
-                                s.recv().await;
-                            } else {
-                                std::future::pending::<()>().await;
-                            }
-                        } => {}
-                    }
+                    wait_signal(&mut sigint, &mut sigterm).await;
                     sig_cancel.cancel();
+                    // Second Ctrl-C / SIGTERM forces immediate exit.
+                    wait_signal(&mut sigint, &mut sigterm).await;
+                    std::process::exit(EXIT_INTERRUPTED);
                 });
 
                 match run_sync(cli.sync, ordered_filters, cancel).await {
@@ -146,6 +134,28 @@ fn main() -> ExitCode {
     });
 
     ExitCode::from(code as u8)
+}
+
+async fn wait_signal(
+    sigint: &mut Option<tokio::signal::unix::Signal>,
+    sigterm: &mut Option<tokio::signal::unix::Signal>,
+) {
+    tokio::select! {
+        _ = async {
+            if let Some(s) = sigint.as_mut() {
+                s.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {}
+        _ = async {
+            if let Some(s) = sigterm.as_mut() {
+                s.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {}
+    }
 }
 
 fn print_error_and_flight_recorder(err: &CliError, rec: &srsync_cli::report::FlightRecorder) {
