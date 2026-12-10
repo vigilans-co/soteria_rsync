@@ -1016,6 +1016,41 @@ INFO session=3f9a1c07 key=alice@laptop peer=[2001:db8::77]:51034 module=backup d
 INFO session=3f9a1c07 finished status=ok duration=192.4s files=6102 bytes=11.4GiB wire=2.2GiB deleted=25 errors=0
 ```
 
+### 8.7 Upgrading the executable and restarting the service
+
+After building a new release binary (`cargo build --release`), install it over `/usr/local/bin/srsync`
+and restart the service. Use `install` (rather than `cp`) so the old binary is unlinked before the
+new one is written, avoiding `Text file busy` while the daemon is running.
+
+**Linux (systemd)**
+
+```sh
+# 1. Install the new executable
+sudo install -m 0755 target/release/srsync /usr/local/bin/srsync
+
+# 2. Restart the service (running transfers get shutdown_grace to finish)
+sudo systemctl restart srsync
+
+# 3. Verify the new binary and service status
+srsync --version
+systemctl status srsync
+srsync key scan localhost
+```
+
+**macOS (launchd)**
+
+```sh
+sudo install -m 0755 target/release/srsync /usr/local/bin/srsync
+sudo launchctl kickstart -k system/com.vigilans.srsync
+srsync --version
+srsync key scan localhost
+```
+
+Your existing `/etc/srsync/srsyncd.toml`, `/etc/srsync/host.key`, `/etc/srsync/authorized_keys`
+and service unit file are preserved across binary upgrades. If the new release introduces
+configuration changes, validate the config before restarting with
+`srsync serve --config /etc/srsync/srsyncd.toml --check`.
+
 ---
 
 ## 9. Client configuration
