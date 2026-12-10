@@ -1,0 +1,31 @@
+[package]
+name = "srsync-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+fast-apple-datapath = []
+
+[dependencies]
+aws-lc-rs.workspace = true
+base64.workspace = true
+quinn.workspace = true
+rcgen.workspace = true
+rustix.workspace = true
+rustls.workspace = true
+socket2.workspace = true
+srsync-proto.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+x509-parser.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

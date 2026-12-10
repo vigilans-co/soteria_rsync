@@ -1,0 +1,32 @@
+[Unit]
+Description=srsync daemon (QUIC + post-quantum file synchronisation)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/srsync serve --config /etc/srsync/srsyncd.toml
+ExecReload=/bin/kill -HUP $MAINPID
+User=srsync
+Group=srsync
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65536
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+# One line per writable module path:
+ReadWritePaths=/srv/backup
+
+[Install]
+WantedBy=multi-user.target

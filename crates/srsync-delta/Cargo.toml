@@ -1,0 +1,18 @@
+[package]
+name = "srsync-delta"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3.workspace = true
+fastcdc.workspace = true
+rayon.workspace = true
+srsync-proto.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

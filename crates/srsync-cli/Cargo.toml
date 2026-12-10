@@ -1,0 +1,40 @@
+[package]
+name = "srsync-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "srsync"
+path = "src/main.rs"
+
+[dependencies]
+base64.workspace = true
+clap.workspace = true
+clap_complete.workspace = true
+indicatif.workspace = true
+libc.workspace = true
+quinn.workspace = true
+rustix.workspace = true
+rustls.workspace = true
+sd-notify.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+srsync-delta.workspace = true
+srsync-engine.workspace = true
+srsync-fs.workspace = true
+srsync-net.workspace = true
+srsync-proto.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true
+tempfile.workspace = true

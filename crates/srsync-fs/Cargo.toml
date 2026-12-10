@@ -1,0 +1,24 @@
+[package]
+name = "srsync-fs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints.rust]
+unsafe_code = "allow"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[dependencies]
+libc.workspace = true
+rustix.workspace = true
+srsync-proto.workspace = true
+thiserror.workspace = true
+unicode-normalization.workspace = true
+xattr.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

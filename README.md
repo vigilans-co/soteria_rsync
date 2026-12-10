@@ -27,7 +27,8 @@ Linux and macOS, needs no SSH, and is a single binary that is client, server and
 11. [Differences from rsync](#11-differences-from-rsync)
 12. [Troubleshooting](#12-troubleshooting)
 13. [Security notes](#13-security-notes)
-14. [Documentation and licence](#14-documentation-and-licence)
+14. [Building, testing and releasing](#14-building-testing-and-releasing)
+15. [Documentation and licence](#15-documentation-and-licence)
 
 ---
 
@@ -64,7 +65,9 @@ sudo install -m 0755 target/release/srsync /usr/local/bin/srsync
 srsync --version
 ```
 
-The same binary must be installed on every machine that takes part in a sync.
+The same binary must be installed on every machine that takes part in a sync. For development
+builds, running the test suite, linting, coverage and release packaging, see
+[Building, testing and releasing](#14-building-testing-and-releasing).
 
 ---
 
@@ -1154,7 +1157,256 @@ Where rsync has a code with the same meaning, the number is the same.
 
 ---
 
-## 14. Documentation and licence
+## 14. Building, testing and releasing
+
+The repository is a six-crate Rust workspace (edition 2024, minimum supported Rust version 1.88)
+that builds a **single executable**, `srsync` (from `crates/srsync-cli`). That one binary serves
+as the client, the daemon (`srsync serve`), the key tool (`srsync keygen`, `srsync key`), the
+remote listing tool (`srsync ls`) and the shell-completion generator (`srsync completions`).
+
+| Crate | Role |
+|---|---|
+| `crates/srsync-proto` | Wire protocol types, length-prefixed `postcard` framing, limits and path/module validation |
+| `crates/srsync-delta` | Windowed FastCDC chunking, BLAKE3 signatures and zero-copy delta generation/reconstruction |
+| `crates/srsync-fs` | fd-relative `SafeRoot` confinement, Linux/macOS filesystem layer, name normalisation and UID/GID cache |
+| `crates/srsync-net` | ML-DSA-65 / Ed25519 identities, `known_hosts` / `authorized_keys`, `X25519MLKEM768` mutual-TLS QUIC transport |
+| `crates/srsync-engine` | Concurrent sender/receiver pipelines, filters, zstd compression, batching, delta resume and stats |
+| `crates/srsync-cli` | The `srsync` executable: CLI, daemon, key management, live progress, verbose and `--stats` reporting |
+
+### 14.1 Building
+
+Ensure the Rust toolchain (stable ≥ 1.88) and native C/CMake toolchain listed in
+[section 2](#2-requirements-and-building) are installed. Native build tools are required because
+`aws-lc-sys` (cryptography) and `zstd-sys` (compression) compile C and assembly sources.
+
+**Development (debug) build** — fast compilation with full debug assertions:
+
+```sh
+cargo build
+# Executable: target/debug/srsync
+```
+
+**Optimised release build** — uses `Cargo.lock` verbatim (`--locked`) and the workspace release
+profile (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`,
+`debug = "line-tables-only"`):
+
+```sh
+cargo build --release --locked
+# Executable: target/release/srsync
+```
+
+`debug = "line-tables-only"` keeps file and line numbers in crash backtraces without full DWARF
+debug info. If you want the smallest possible binary, run `strip target/release/srsync` after
+building.
+
+**Install locally** (pick one):
+
+```sh
+# System-wide install (matches the paths in contrib/ service units)
+sudo install -m 0755 target/release/srsync /usr/local/bin/srsync
+
+# Or into ~/.cargo/bin
+cargo install --path crates/srsync-cli --locked
+```
+
+**Quick smoke check:**
+
+```sh
+srsync --version
+srsync --help
+```
+
+### 14.2 Formatting, linting and dependency checks
+
+The workspace enforces strict compile-time lints via `Cargo.toml` and `clippy.toml`:
+
+* `unsafe_code = "deny"` in every crate except `srsync-fs` (which wraps low-level POSIX/Darwin
+  syscalls).
+* `clippy::unwrap_used = "deny"` and `clippy::expect_used = "deny"` in all non-test code.
+
+Run the formatting and linter checks before committing or releasing:
+
+```sh
+# Check formatting
+cargo fmt --check
+
+# Lint all crates, binaries and tests with warnings treated as errors
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+To verify that no dependency pulls in `ring` alongside `aws-lc-rs`:
+
+```sh
+cargo tree --workspace -i ring
+# Expected: "error: package ID specification `ring` did not match any packages"
+```
+
+### 14.3 Testing and code coverage
+
+**Run the entire test suite** (unit tests, property tests, filesystem confinement checks, and
+live loopback QUIC push/pull/delta/security end-to-end tests):
+
+```sh
+cargo test --workspace
+```
+
+**Run tests for an individual crate or test target:**
+
+```sh
+cargo test -p srsync-proto
+cargo test -p srsync-delta
+cargo test -p srsync-fs
+cargo test -p srsync-net
+cargo test -p srsync-engine
+cargo test -p srsync-cli --test unit_tests
+cargo test -p srsync-cli --test e2e_tests
+```
+
+**Run a single test with output shown:**
+
+```sh
+cargo test -p srsync-cli --test e2e_tests <test_name> -- --nocapture
+```
+
+**Run the suite in release mode** (recommended before tagging a release):
+
+```sh
+cargo test --workspace --release --locked
+```
+
+**Measure line coverage** using LLVM source-based instrumentation:
+
+```sh
+# One-time setup
+rustup component add llvm-tools-preview
+cargo install cargo-llvm-cov --locked
+
+# Summary table across all workspace crates
+cargo llvm-cov --workspace --summary-only
+
+# Detailed HTML report in target/llvm-cov/html/index.html
+cargo llvm-cov --workspace --html
+```
+
+**Validate the service definitions** on their respective platforms:
+
+```sh
+# Linux (systemd)
+systemd-analyze verify contrib/systemd/srsync.service
+
+# macOS (launchd)
+plutil -lint contrib/launchd/com.vigilans.srsync.plist
+```
+
+### 14.4 Releasing the executable
+
+**Supported release targets:**
+
+| Target triple | Platform | Build host notes |
+|---|---|---|
+| `x86_64-unknown-linux-gnu` | Linux x86_64 | Build on Linux (use an older distro/container glibc baseline if distributing widely) |
+| `aarch64-unknown-linux-gnu` | Linux ARM64 | Build natively on ARM64 Linux or with a matching cross C/CMake sysroot |
+| `aarch64-apple-darwin` | macOS Apple Silicon | Build on macOS with Apple clang (Xcode Command Line Tools) |
+| `x86_64-apple-darwin` | macOS Intel | Build on macOS with Apple clang (Xcode Command Line Tools) |
+
+Because `aws-lc-sys` and `zstd-sys` compile native C/assembly code, building each OS family on a
+native host (or CI runner) avoids cross-toolchain issues.
+
+**Step 1 — Bump the version**
+
+Update `version` under `[workspace.package]` in `Cargo.toml` (all six crates inherit it via
+`version.workspace = true`), then refresh `Cargo.lock`:
+
+```sh
+cargo check --workspace
+```
+
+**Step 2 — Run the pre-release verification gate**
+
+```sh
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --release --locked
+```
+
+**Step 3 — Build and package the release archive**
+
+Run the following on each target platform (or CI matrix job). Installing `cargo-auditable`
+(`cargo install cargo-auditable --locked`) is recommended so the released binary embeds a
+machine-readable dependency list (SBOM):
+
+```sh
+VERSION="0.1.0"
+TARGET="$(rustc -vV | awk '/^host:/ { print $2 }')"
+STAGE="srsync-${VERSION}-${TARGET}"
+
+# Build the release binary (use `cargo auditable build` if cargo-auditable is installed)
+cargo build --release --locked --target "${TARGET}"
+# cargo auditable build --release --locked --target "${TARGET}"
+
+# Optional: strip debug line tables to reduce binary size
+# strip "target/${TARGET}/release/srsync"
+
+# Verify the binary runs and reports the expected version
+"target/${TARGET}/release/srsync" --version
+
+# Stage the executable, docs and service definitions
+rm -rf "dist/${STAGE}"
+mkdir -p "dist/${STAGE}/contrib"
+install -m 0755 "target/${TARGET}/release/srsync" "dist/${STAGE}/srsync"
+cp LICENSE README.md "dist/${STAGE}/"
+cp -R contrib/systemd contrib/launchd "dist/${STAGE}/contrib/"
+
+# Create the tarball and SHA-256 checksum
+tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+(cd dist && sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256")
+# On macOS (where sha256sum may not be installed):
+# (cd dist && shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256")
+```
+
+**Step 4 — macOS code signing and notarisation (for distributed binaries)**
+
+Locally built binaries run without extra steps, but macOS Gatekeeper blocks unsigned binaries
+downloaded from the internet. When publishing macOS archives for external users:
+
+```sh
+codesign --force --options runtime --timestamp \
+  --sign "Developer ID Application: <Your Name (TEAMID)>" \
+  "dist/${STAGE}/srsync"
+```
+
+Re-create the archive (or wrap it in a `.zip`), submit it with
+`xcrun notarytool submit … --wait`, and regenerate its SHA-256 checksum afterwards.
+
+**Step 5 — Tag and publish**
+
+Commit the version bump (`Cargo.toml` and `Cargo.lock`), create an annotated tag matching the
+release version, and push it:
+
+```sh
+git tag -a "v${VERSION}" -m "srsync ${VERSION}"
+git push origin "v${VERSION}"
+```
+
+Combine the per-target `.sha256` files into a single `SHA256SUMS` file and upload all
+`srsync-<version>-<target>.tar.gz` archives alongside `SHA256SUMS` to the release page.
+
+Users installing a release archive can verify the checksum before unpacking:
+
+```sh
+# Linux
+sha256sum -c --ignore-missing SHA256SUMS
+
+# macOS
+shasum -a 256 -c --ignore-missing SHA256SUMS
+
+tar -xzf "srsync-${VERSION}-${TARGET}.tar.gz"
+sudo install -m 0755 "srsync-${VERSION}-${TARGET}/srsync" /usr/local/bin/srsync
+```
+
+---
+
+## 15. Documentation and licence
 
 * [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — the complete design: protocol, algorithms,
   security model, concurrency, statistics, test plan and implementation roadmap.
