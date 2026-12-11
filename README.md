@@ -1,5 +1,7 @@
 # soteria_rsync
 
+![Soteria](docs/data/Soteria.jpeg)
+
 A modern rsync replacement in Rust over QUIC with Post-Quantum Cryptography (PQC).
 
 The command is **`srsync`**. It synchronises directory trees between machines (and locally),
