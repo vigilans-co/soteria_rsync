@@ -63,15 +63,32 @@ fn trust_store_parsing_and_mutations() {
     let line1 = id1.public_line("alice@laptop");
     let line2 = id2.public_line("ci-runner");
     authorize_key_in_file(&auth_path, &line1).unwrap();
+    // Newly created authorized_keys must pass strict permission checks even under umask 0002.
+    let mode_new = std::fs::metadata(&auth_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode_new & 0o022, 0, "authorized_keys must not be group/other writable: {mode_new:04o}");
+    assert!(AuthorizedKeys::load_file(&auth_path, true).is_ok());
+
+    // Pre-existing 0640 mode (e.g. root:srsync /etc/srsync/authorized_keys) must be preserved.
+    std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o640)).unwrap();
     authorize_key_in_file(&auth_path, &line2).unwrap();
+    let mode_preserved = std::fs::metadata(&auth_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode_preserved, 0o640);
+
     // Duplicate rejected
     assert!(authorize_key_in_file(&auth_path, &line1).is_err());
 
-    std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o644)).unwrap();
     let ak = AuthorizedKeys::load_file(&auth_path, true).unwrap();
     assert_eq!(ak.len(), 2);
     assert!(ak.contains_name("alice@laptop"));
     assert_eq!(ak.lookup(&id1.fingerprint()).unwrap().name, "alice@laptop");
+
+    // Pre-existing insecure mode 0664 is tightened when authorizing another key.
+    let id3 = Identity::generate(KeyAlgorithm::Ed25519).unwrap();
+    std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o664)).unwrap();
+    authorize_key_in_file(&auth_path, &id3.public_line("deploy")).unwrap();
+    let mode_fixed = std::fs::metadata(&auth_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode_fixed, 0o644);
+    assert_eq!(AuthorizedKeys::load_file(&auth_path, true).unwrap().len(), 3);
 
     // World-writable fails permission check
     std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o666)).unwrap();

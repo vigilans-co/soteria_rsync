@@ -44,7 +44,7 @@ pub fn check_policy(
     let module = cfg
         .modules
         .iter()
-        .find(|m| m.name == hello.module && m.allow.contains(key_name))
+        .find(|m| m.name == hello.module && (m.allow.contains(key_name) || m.allow.contains("*")))
         .ok_or_else(|| PolicyError::new(AbortCode::PermissionDenied, "module not available"))?;
 
     // 2. Write permission on Push
@@ -272,7 +272,7 @@ fn format_locate_err(
 pub fn visible_modules(cfg: &ValidatedDaemonConfig, key_name: &str) -> Vec<ModuleInfo> {
     cfg.modules
         .iter()
-        .filter(|m| m.allow.contains(key_name))
+        .filter(|m| m.allow.contains(key_name) || m.allow.contains("*"))
         .map(|m| ModuleInfo {
             name: m.name.clone(),
             comment: m.comment.clone(),

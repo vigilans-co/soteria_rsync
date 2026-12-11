@@ -755,3 +755,52 @@ fn counters_merge_remote_progress_push_and_pull() {
         r.finish();
     }
 }
+
+#[test]
+fn daemon_wildcard_allow_matches_any_authorized_key_without_warning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host_key = tmp.path().join("host.key");
+    let ak_path = tmp.path().join("authorized_keys");
+    let mod_dir = tmp.path().join("shared");
+    std::fs::create_dir(&mod_dir).unwrap();
+
+    let host_id = srsync_net::Identity::generate(srsync_net::KeyAlgorithm::MlDsa65).unwrap();
+    host_id.save_keypair(&host_key, "srv", false).unwrap();
+    let cli_id = srsync_net::Identity::generate(srsync_net::KeyAlgorithm::MlDsa65).unwrap();
+    srsync_net::authorize_key_in_file(&ak_path, &cli_id.public_line("bob")).unwrap();
+
+    let cfg_path = tmp.path().join("srsyncd.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "[server]\nlisten = \"127.0.0.1:0\"\nhost_key = \"{}\"\nauthorized_keys = \"{}\"\n\n[[module]]\nname = \"pub\"\npath = \"{}\"\nallow = [\"*\"]\n",
+            host_key.display(),
+            ak_path.display(),
+            mod_dir.display(),
+        ),
+    )
+    .unwrap();
+
+    let (cfg, _id, _ak) =
+        srsync_cli::daemon::config::load_and_validate_daemon_config(&cfg_path, None, None).unwrap();
+    assert!(cfg.warnings.is_empty(), "wildcard '*' must not warn: {:?}", cfg.warnings);
+    let mods = srsync_cli::daemon::authorize::visible_modules(&cfg, "bob");
+    assert_eq!(mods.len(), 1);
+    assert_eq!(mods[0].name, "pub");
+
+    let hello = Hello {
+        protocol: PROTOCOL_VERSION,
+        min_protocol: MIN_PROTOCOL,
+        software: "test".into(),
+        caps: caps::ALL_V1,
+        direction: Direction::Pull,
+        module: "pub".into(),
+        paths: vec![RemotePath {
+            path: vec![],
+            trailing_slash: true,
+        }],
+        options: SessionOptions::default(),
+        event_level: EventLevel::Progress,
+    };
+    assert!(srsync_cli::daemon::authorize::check_policy(&cfg, "bob", &hello).is_ok());
+}

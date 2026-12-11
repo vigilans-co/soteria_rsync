@@ -246,7 +246,7 @@ pub fn load_and_validate_daemon_config(
         }
         let mut allow = HashSet::new();
         for key_name in m.allow {
-            if !authorized_keys.contains_name(&key_name) {
+            if key_name != "*" && !authorized_keys.contains_name(&key_name) {
                 warnings.push(format!(
                     "module {:?}: allow entry {:?} is not in authorized_keys",
                     m.name, key_name

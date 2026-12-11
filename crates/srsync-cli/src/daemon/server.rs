@@ -60,7 +60,10 @@ impl DaemonState {
                 .modules
                 .iter()
                 .find(|m| m.name == s.module_name)
-                .map(|m| m.allow.contains(&s.key_name) && m.path == s.module_path)
+                .map(|m| {
+                    (m.allow.contains(&s.key_name) || m.allow.contains("*"))
+                        && m.path == s.module_path
+                })
                 .unwrap_or(false);
             if !still_key_ok || !still_mod_ok {
                 tracing::warn!(
@@ -192,7 +195,13 @@ pub async fn run_daemon_loop(
                     std::future::pending::<()>().await;
                 }
             } => {
-                let _ = sd_notify::notify(&[sd_notify::NotifyState::Reloading]);
+                // On systemd v253+, RELOADING=1 must include MONOTONIC_USEC or systemd
+                // treats the reload as failed and terminates the service.
+                if let Ok(ts) = sd_notify::NotifyState::monotonic_usec_now() {
+                    let _ = sd_notify::notify(&[sd_notify::NotifyState::Reloading, ts]);
+                } else {
+                    let _ = sd_notify::notify(&[sd_notify::NotifyState::Reloading]);
+                }
                 match load_and_validate_daemon_config(
                     &config_path,
                     listen_override.as_deref(),
@@ -220,6 +229,9 @@ pub async fn run_daemon_loop(
             }
             inc = endpoint.accept() => inc,
         };
+
+        // Reap finished connection tasks so they do not accumulate in active_tasks.
+        while active_tasks.try_join_next().is_some() {}
 
         let Some(inc) = incoming else {
             break;
@@ -254,6 +266,11 @@ pub async fn run_daemon_loop(
         }
     }
     endpoint.close(0u32.into(), b"shutdown");
+    active_tasks.abort_all();
+    let _ = tokio::time::timeout(Duration::from_millis(500), async {
+        while active_tasks.join_next().await.is_some() {}
+    })
+    .await;
     Ok(())
 }
 
@@ -565,7 +582,11 @@ async fn handle_connection(
                                 &Control::Finished(Box::new(recv_stats)),
                             )
                             .await;
-                            let _ = read_frame_async::<_, Control>(&mut ctrl_r, &mut scratch).await;
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(5),
+                                read_frame_async::<_, Control>(&mut ctrl_r, &mut scratch),
+                            )
+                            .await;
                         }
                         Err(e) => {
                             let _ = write_frame_async(

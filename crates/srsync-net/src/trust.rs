@@ -1,7 +1,10 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+
+use rustix::fs::{Gid, Mode, OFlags, RawMode, Uid, fchmod, fchown, open};
 
 use crate::error::NetError;
 use crate::identity::{Fingerprint, KeyAlgorithm, validate_key_name};
@@ -74,7 +77,8 @@ impl AuthorizedKeys {
                 return Err(NetError::InsecurePermissions {
                     path: path.to_path_buf(),
                     reason: format!(
-                        "authorized_keys has mode {mode:04o}; must not be writable by group or others"
+                        "authorized_keys has mode {mode:04o}; must not be writable by group or others (run: chmod go-w {})",
+                        path.display()
                     ),
                 });
             }
@@ -309,6 +313,15 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<(), NetError> {
     {
         fs::create_dir_all(parent)?;
     }
+    let existing_meta = fs::metadata(path).ok();
+    // Preserve existing permissions (stripping group/other write bits so the daemon
+    // never rejects an authorized_keys file updated under a permissive umask such as
+    // Ubuntu's default 0002), or default to 0644 for a new file.
+    let target_mode: u32 = match &existing_meta {
+        Some(m) => (m.mode() & 0o777) & !0o022,
+        None => 0o644,
+    };
+
     let tmp_name = format!(
         ".{}.{}.tmp",
         path.file_name()
@@ -317,7 +330,36 @@ fn atomic_write(path: &Path, data: &[u8]) -> Result<(), NetError> {
         std::process::id()
     );
     let tmp = path.with_file_name(tmp_name);
-    fs::write(&tmp, data)?;
-    fs::rename(&tmp, path)?;
+
+    let write_res: Result<(), NetError> = (|| {
+        let fd = open(
+            &tmp,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600 as RawMode),
+        )
+        .map_err(|e| NetError::Io(e.into()))?;
+        let mut f = File::from(fd);
+        f.write_all(data)?;
+        f.sync_all()?;
+        fchmod(&f, Mode::from_raw_mode(target_mode as RawMode))
+            .map_err(|e| NetError::Io(e.into()))?;
+        if let Some(m) = &existing_meta {
+            // Preserve owner/group (e.g. root:srsync on /etc/srsync/authorized_keys when run via sudo).
+            let _ = fchown(
+                &f,
+                Some(Uid::from_raw(m.uid())),
+                Some(Gid::from_raw(m.gid())),
+            );
+        }
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
     Ok(())
 }
