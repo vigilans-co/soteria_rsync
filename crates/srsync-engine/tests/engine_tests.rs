@@ -154,6 +154,8 @@ async fn sync_to_dest_spec(
     result
 }
 
+/// Linux-only: macOS has no xattr namespaces, so the `user` namespace admits every name there.
+#[cfg(target_os = "linux")]
 #[test]
 fn receive_policy_masks_setid_and_filters_xattr_namespaces() {
     let policy = ReceivePolicy::default();
