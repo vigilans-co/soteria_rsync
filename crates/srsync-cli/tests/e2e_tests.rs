@@ -1079,7 +1079,9 @@ async fn connect_test_client(daemon: &TestDaemon) -> srsync_net::ConnectedPeer {
 
 async fn stop_test_daemon(daemon: TestDaemon) {
     daemon.shutdown.cancel();
-    tokio::time::timeout(Duration::from_secs(3), daemon.task)
+    // The daemon drains sessions for up to 30 s, and a session may linger for a few seconds
+    // waiting for the peer to close, so allow more than the drain limit.
+    tokio::time::timeout(Duration::from_secs(40), daemon.task)
         .await
         .unwrap()
         .unwrap();

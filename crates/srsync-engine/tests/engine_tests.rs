@@ -1382,3 +1382,28 @@ async fn bridge_zstd_channel_memlink_reset_stop_and_rate_limiter() {
     assert!(c.snapshot().active.is_empty());
     let _ = Ordering::Relaxed;
 }
+
+/// Regression: the receiver used to drop its `MemLink` half before `finish` was signaled, so the
+/// sender's accept loop could see "peer closed" and fail a local sync that had fully completed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_sync_does_not_fail_when_receiver_finishes_before_sender() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut tasks = Vec::new();
+    for i in 0..48u64 {
+        let src = tmp.path().join(format!("src{i}"));
+        let dst = tmp.path().join(format!("dst{i}"));
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("a.txt"), b"hello").unwrap();
+        fs::write(src.join("sub/b.bin"), pseudo_bytes(4096, i)).unwrap();
+        tasks.push(tokio::spawn(async move {
+            let res = sync_dirs(&src, true, &dst, true, SessionOptions::default(), false).await;
+            (res, dst)
+        }));
+    }
+    for task in tasks {
+        let (res, dst) = task.await.unwrap();
+        assert!(res.is_ok(), "local sync failed: {:?}", res.err());
+        assert!(dst.join("sub/b.bin").exists());
+    }
+}

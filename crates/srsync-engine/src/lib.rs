@@ -210,6 +210,10 @@ pub async fn run_local_sync_with_policy(
         tuning: tuning.clone(),
         location: "local".into(),
     };
+    // Keep the receiver's half of the link alive until `finish` is signaled. Otherwise the
+    // receiver dropping its `MemLink` races the sender's accept loop, which would then see
+    // "peer closed" before it observes `finish` and fail an otherwise successful sync.
+    let receiver_link_guard = link_receiver.clone();
     let receiver_ctx = SessionCtx {
         link: link_receiver,
         options,
@@ -227,6 +231,7 @@ pub async fn run_local_sync_with_policy(
     let sender_task = tokio::spawn(run_sender(sender_ctx, sources));
     let recv_res = run_receiver(receiver_ctx, dest).await;
     finish.cancel();
+    drop(receiver_link_guard);
 
     match recv_res {
         Ok(recv_stats) => {
