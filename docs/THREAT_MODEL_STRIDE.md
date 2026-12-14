@@ -28,7 +28,7 @@ the claim can be re-verified after changes. Every **gap** is something the code 
    * [I — Information disclosure](#64-i--information-disclosure)
    * [D — Denial of service](#65-d--denial-of-service)
    * [E — Elevation of privilege](#66-e--elevation-of-privilege)
-7. [Findings and prioritised recommendations](#7-findings-and-prioritised-recommendations)
+7. [Findings and prioritized recommendations](#7-findings-and-prioritized-recommendations)
 8. [Operator hardening checklist](#8-operator-hardening-checklist)
 9. [Security test plan](#9-security-test-plan)
 10. [Accepted risks and out of scope](#10-accepted-risks-and-out-of-scope)
@@ -42,7 +42,7 @@ the claim can be re-verified after changes. Every **gap** is something the code 
 
 * The `srsync` client in all three roles: local copy, push (client is the sender) and pull (client
   is the receiver).
-* The `srsync serve` daemon: QUIC listener, authentication, module authorisation, session engine,
+* The `srsync serve` daemon: QUIC listener, authentication, module authorization, session engine,
   reload and shutdown.
 * Key management commands: `keygen`, `key show|scan|trust|forget|authorize`.
 * On-disk state: identities, `known_hosts`, `authorized_keys`, `srsyncd.toml`, logs, temp and
@@ -203,7 +203,7 @@ stable; recommendation IDs (`REC-01`, …) are in §7.
 
 ## 5. STRIDE-per-element matrix
 
-`●` = analysed threats exist; `–` = not applicable to this element type or no credible threat.
+`●` = analyzed threats exist; `–` = not applicable to this element type or no credible threat.
 
 | Element | S | T | R | I | D | E | Threats |
 |---|---|---|---|---|---|---|---|
@@ -236,7 +236,7 @@ Format for every entry:
 
 #### S-01 Impersonating a client to the daemon
 
-* **Threat:** EE3 connects to P2 claiming to be an authorised client (TB1 → TB2).
+* **Threat:** EE3 connects to P2 claiming to be an authorized client (TB1 → TB2).
 * **In place:**
   * Mutual TLS 1.3; the client certificate is required (`srsync-net/src/tls.rs › server_config`
     uses `with_client_cert_verifier`).
@@ -334,7 +334,7 @@ Format for every entry:
   `authorized_keys` are rejected. `srsync serve --check` warns about `allow` entries not present
   in `authorized_keys`.
 * **Gaps:** `allow = ["*"]` grants every key that is in `authorized_keys`, now and in the future.
-  Authorising a new key for module A silently grants it every wildcard module. `--check` does not
+  Authorizing a new key for module A silently grants it every wildcard module. `--check` does not
   flag wildcard modules.
 * **Risk:** M × M → **Medium**.
 * **Recommendation:** REC-09.
@@ -369,7 +369,7 @@ Format for every entry:
 
 #### T-03 Escaping the module (path traversal, symlink races)
 
-* **Threat:** an authorised but malicious client reads or writes outside the module root (TB3).
+* **Threat:** an authorized but malicious client reads or writes outside the module root (TB3).
 * **In place:**
   * Wire paths are split strictly by `split_relative`: `""`, `.`, `..`, NUL and empty components
     are errors, and depth is at most 1,024 (`srsync-proto/src/limits.rs`).
@@ -382,11 +382,11 @@ Format for every entry:
     destination.
   * Covered by e2e tests: symlink confinement, root protection, read-only and no-delete modules.
 * **Gaps:** on Linux, `openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)` would give kernel-enforced
-  confinement as defence in depth. The current userspace walk is correct but stands alone.
+  confinement as defense in depth. The current userspace walk is correct but stands alone.
 * **Risk:** L × H → **Medium** (impact-driven).
 * **Recommendation:** REC-17 (optional hardening).
 
-#### T-04 Destructive or malicious writes by an authorised client
+#### T-04 Destructive or malicious writes by an authorized client
 
 * **Threat:** a malicious or compromised client (stolen key, ransomware on the laptop) overwrites
   or deletes module contents through a legitimate push.
@@ -489,7 +489,7 @@ Format for every entry:
   * There is no `cargo audit` / `cargo deny` gate.
   * `cargo auditable` (SBOM) is commented out, and a bare `cargo-auditable` command on line 17 of
     `scripts/release_srsync.sh` fails if the tool is not installed.
-  * macOS signing and notarisation are not automated.
+  * macOS signing and notarization are not automated.
 * **Risk:** L × H → **Medium**.
 * **Recommendation:** REC-11.
 
@@ -563,7 +563,7 @@ Format for every entry:
   return the identical message "module not available". `srsync ls` lists only modules whose
   `allow` contains the key (`visible_modules`).
 * **Gaps:** anyone can obtain the server's public key and fingerprint and confirm an srsync daemon
-  (`srsync key scan` works without authorisation). This is inherent to TLS server authentication.
+  (`srsync key scan` works without authorization). This is inherent to TLS server authentication.
 * **Risk:** H × L → **Medium** for fingerprinting; Low otherwise (accepted).
 
 #### I-04 Reading outside a module
@@ -577,7 +577,7 @@ Format for every entry:
 * **Threat:** key B pulls files that key A pushed into the same module.
 * **In place:** access control is per module, by design.
 * **Gaps:** wildcard and multi-key modules give every listed key full read access to everything in
-  them. There is no per-key sub-tree.
+  them. There is no per-key subtree.
 * **Risk:** M × M → **Medium** (configuration-dependent).
 * **Recommendation:** REC-09.
 
@@ -642,7 +642,7 @@ Format for every entry:
 
 #### D-02 Authenticated connections that bypass session limits
 
-* **Threat:** a holder of an authorised key opens many connections that never send `Hello`, or that
+* **Threat:** a holder of an authorized key opens many connections that never send `Hello`, or that
   only send `ListModules`.
 * **In place:** `HELLO_DEADLINE` = 120 s, `idle_timeout` (default 60 s), and
   `max_sessions`/`max_sessions_per_key` counted at `Hello`.
@@ -667,14 +667,14 @@ Format for every entry:
 
 #### D-04 Disk exhaustion
 
-* **Threat:** an authorised client fills the module filesystem, or leaves `.srsync-partial` files
+* **Threat:** an authorized client fills the module filesystem, or leaves `.srsync-partial` files
   behind.
 * **In place:** none in srsync (`--max-size` is a client option).
 * **Gaps:** no per-module quota, no daemon-side maximum file size, no partial-file expiry.
 * **Risk:** M × M → **Medium**.
 * **Recommendation:** REC-06.
 
-#### D-05 Bandwidth monopolisation
+#### D-05 Bandwidth monopolization
 
 * **In place:** the effective rate is the minimum of `limits.max_bw_per_session`, module `max_bw`
   and the client `--bwlimit` (`authorize.rs`).
@@ -702,7 +702,7 @@ Format for every entry:
 
 #### E-01 Setuid and setgid files planted through a push
 
-* **Threat:** an authorised client pushes an executable with mode `04755` (or `02755`). With
+* **Threat:** an authorized client pushes an executable with mode `04755` (or `02755`). With
   `-a`/`-p` the daemon applies the full mode from the wire: `fchmod(file, job.entry.mode)` at
   install and in `check_and_apply_meta_only` (`srsync-engine/src/receiver.rs`). Only
   `--no-perms` masks to `0o777`.
@@ -793,7 +793,7 @@ Format for every entry:
 
 ---
 
-## 7. Findings and prioritised recommendations
+## 7. Findings and prioritized recommendations
 
 ### 7.1 Summary of significant findings
 
