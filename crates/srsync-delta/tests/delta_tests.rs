@@ -8,7 +8,9 @@ fn pseudo_random(len: usize, seed: u64) -> Vec<u8> {
     let mut out = vec![0u8; len];
     let mut state = seed.wrapping_add(0x9e3779b97f4a7c15);
     for chunk in out.chunks_mut(8) {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let bytes = state.to_le_bytes();
         chunk.copy_from_slice(&bytes[..chunk.len()]);
     }
@@ -45,7 +47,11 @@ fn windowed_chunker_matches_whole_buffer() {
     for step in [4096, 1_000_000, usize::MAX] {
         let mut got = Vec::new();
         let total = for_each_chunk(
-            SmallReader { data: &data, pos: 0, step },
+            SmallReader {
+                data: &data,
+                pos: 0,
+                step,
+            },
             p,
             |off, chunk| {
                 got.push((off, chunk.len()));

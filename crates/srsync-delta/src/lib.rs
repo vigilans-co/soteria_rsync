@@ -33,7 +33,12 @@ pub fn for_each_chunk<R: Read>(
             }
         }
         let mut consumed = 0usize;
-        for c in FastCDC::new(&buf[..filled], p.min as usize, p.avg as usize, p.max as usize) {
+        for c in FastCDC::new(
+            &buf[..filled],
+            p.min as usize,
+            p.avg as usize,
+            p.max as usize,
+        ) {
             // A cut point is final only if the chunker saw `max` bytes ahead, or the input ended.
             if !eof && filled - c.offset < p.max as usize {
                 break;
@@ -69,7 +74,12 @@ pub fn build_signature<R: Read>(mut r: R, p: ChunkParams) -> io::Result<(u64, Ve
         }
         spans.clear();
         let mut consumed = 0usize;
-        for c in FastCDC::new(&buf[..filled], p.min as usize, p.avg as usize, p.max as usize) {
+        for c in FastCDC::new(
+            &buf[..filled],
+            p.min as usize,
+            p.avg as usize,
+            p.max as usize,
+        ) {
             if !eof && filled - c.offset < p.max as usize {
                 break;
             }
@@ -125,7 +135,10 @@ impl BasisIndex {
     /// Resolve a `Copy { basis, first, count }` into `(byte_offset, byte_len)`.
     pub fn range(&self, basis: u8, first: u32, count: u32) -> io::Result<(u64, u64)> {
         if count == 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "zero-count copy"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "zero-count copy",
+            ));
         }
         let chunks = self
             .layout
@@ -182,7 +195,15 @@ pub fn compute_delta<R: Read>(
     mut emit: impl FnMut(DeltaOp) -> io::Result<()>,
 ) -> io::Result<DeltaSummary> {
     compute_delta_borrowed(src, p, index, |op| match op {
-        DeltaOpRef::Copy { basis, first, count } => emit(DeltaOp::Copy { basis, first, count }),
+        DeltaOpRef::Copy {
+            basis,
+            first,
+            count,
+        } => emit(DeltaOp::Copy {
+            basis,
+            first,
+            count,
+        }),
         DeltaOpRef::Data(slice) => emit(DeltaOp::Data(slice.to_vec())),
     })
 }
@@ -211,7 +232,11 @@ pub fn compute_delta_borrowed<R: Read>(
                     }
                     _ => {
                         if let Some((basis, first, count)) = run.replace((basis, idx, 1)) {
-                            emit(DeltaOpRef::Copy { basis, first, count })?;
+                            emit(DeltaOpRef::Copy {
+                                basis,
+                                first,
+                                count,
+                            })?;
                         }
                     }
                 }
@@ -219,7 +244,11 @@ pub fn compute_delta_borrowed<R: Read>(
             _ => {
                 literal += data.len() as u64;
                 if let Some((basis, first, count)) = run.take() {
-                    emit(DeltaOpRef::Copy { basis, first, count })?;
+                    emit(DeltaOpRef::Copy {
+                        basis,
+                        first,
+                        count,
+                    })?;
                 }
                 emit(DeltaOpRef::Data(data))?;
             }
@@ -227,7 +256,11 @@ pub fn compute_delta_borrowed<R: Read>(
         Ok(())
     })?;
     if let Some((basis, first, count)) = run.take() {
-        emit(DeltaOpRef::Copy { basis, first, count })?;
+        emit(DeltaOpRef::Copy {
+            basis,
+            first,
+            count,
+        })?;
     }
     Ok(DeltaSummary {
         len,
@@ -248,16 +281,20 @@ pub fn apply_ops<W: Write>(
     let mut written = 0u64;
     for op in ops {
         match op {
-            DeltaOp::Copy { basis, first, count } => {
+            DeltaOp::Copy {
+                basis,
+                first,
+                count,
+            } => {
                 let (off, len) = index.range(*basis, *first, *count)?;
                 let src = bases
                     .get(*basis as usize)
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing basis"))?;
                 let start = off as usize;
                 let end = start + len as usize;
-                let slice = src
-                    .get(start..end)
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "basis out of bounds"))?;
+                let slice = src.get(start..end).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "basis out of bounds")
+                })?;
                 hasher.update(slice);
                 out.write_all(slice)?;
                 written += len;

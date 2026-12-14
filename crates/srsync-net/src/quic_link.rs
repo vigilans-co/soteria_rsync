@@ -136,14 +136,20 @@ impl Link for QuicLink {
         Box::pin(async move {
             let (s, r) = self.conn.open_bi().await.map_err(map_conn_err)?;
             self.streams_opened.fetch_add(1, Ordering::Relaxed);
-            Ok((Box::new(QuicWrite(s)) as BoxWrite, Box::new(QuicRead(r)) as BoxRead))
+            Ok((
+                Box::new(QuicWrite(s)) as BoxWrite,
+                Box::new(QuicRead(r)) as BoxRead,
+            ))
         })
     }
 
     fn accept_bi(&self) -> BoxFuture<'_, io::Result<(BoxWrite, BoxRead)>> {
         Box::pin(async move {
             let (s, r) = self.conn.accept_bi().await.map_err(map_conn_err)?;
-            Ok((Box::new(QuicWrite(s)) as BoxWrite, Box::new(QuicRead(r)) as BoxRead))
+            Ok((
+                Box::new(QuicWrite(s)) as BoxWrite,
+                Box::new(QuicRead(r)) as BoxRead,
+            ))
         })
     }
 

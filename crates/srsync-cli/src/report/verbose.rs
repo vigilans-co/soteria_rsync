@@ -1,7 +1,7 @@
 use std::io::{self, Write};
 
 use srsync_fs::escape_display;
-use srsync_proto::{Action, Decision, EntryKind, Event, Item, TransferMode};
+use srsync_proto::{Action, Decision, EntryKind, Event, Item, Phase, TransferMode};
 
 use crate::report::format::{fmt_bytes, fmt_duration_us};
 
@@ -39,7 +39,7 @@ impl VerboseReporter {
                 ),
             )),
             Event::Phase(phase) if self.cfg.verbosity >= 3 && !self.cfg.quiet => {
-                Some((true, format!("phase: {phase:?}")))
+                Some((true, format!("phase: {}", display_phase(*phase))))
             }
             Event::Decision(dec) if self.cfg.verbosity >= 2 && !self.cfg.quiet => {
                 format_decision(dec).map(|s| (false, s))
@@ -94,14 +94,22 @@ impl VerboseReporter {
     }
 }
 
+fn display_phase(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Connecting => "Connecting",
+        Phase::Handshake => "Handshake",
+        Phase::Scanning => "Scanning",
+        Phase::Transferring => "Transferring",
+        Phase::Deleting => "Deleting",
+        Phase::Finalising => "Finalizing",
+        Phase::Done => "Done",
+    }
+}
+
 pub fn format_itemize(item: &Item, is_push: bool) -> String {
     let prefix = item.change.format_prefix(item.kind, is_push);
     let path = escape_display(&item.path);
-    let suffix = if item.kind == EntryKind::Dir {
-        "/"
-    } else {
-        ""
-    };
+    let suffix = if item.kind == EntryKind::Dir { "/" } else { "" };
     let dry = if item.dry_run { " (dry run)" } else { "" };
     if let Some(ref target) = item.link_target {
         format!("{prefix} {path} -> {}{dry}", escape_display(target))

@@ -3,6 +3,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{Gid, Mode, OFlags, RawMode, Uid, fchmod, fchown, open};
 
@@ -11,8 +12,8 @@ use crate::identity::{Fingerprint, KeyAlgorithm, validate_key_name};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum MinIdentity {
-    #[default]
     Any,
+    #[default]
     MlDsa65,
 }
 
@@ -30,6 +31,62 @@ pub struct KeyEntry {
     pub name: String,
     pub algorithm: KeyAlgorithm,
     pub fingerprint: Fingerprint,
+    pub expires: Option<String>,
+}
+
+impl KeyEntry {
+    pub fn is_expired_at(&self, now: SystemTime) -> bool {
+        let Some(expires) = &self.expires else {
+            return false;
+        };
+        let Some(expiry_date) = parse_date(expires) else {
+            return true;
+        };
+        let now_day = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() / 86_400;
+        let (year, month, day) = civil_from_days(now_day as i64);
+        date_number(year, month, day) > expiry_date
+    }
+}
+
+fn parse_date(raw: &str) -> Option<i32> {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let year = raw[0..4].parse::<i32>().ok()?;
+    let month = raw[5..7].parse::<u32>().ok()?;
+    let day = raw[8..10].parse::<u32>().ok()?;
+    if !(1..=12).contains(&month) {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let max_day = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    (1..=max_day)
+        .contains(&day)
+        .then_some(year * 10_000 + month as i32 * 100 + day as i32)
+}
+
+fn date_number(year: i32, month: u32, day: u32) -> i32 {
+    year * 10_000 + month as i32 * 100 + day as i32
+}
+
+fn civil_from_days(days: i64) -> (i32, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    year += i64::from(month <= 2);
+    (year as i32, month as u32, day as u32)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -73,6 +130,13 @@ impl AuthorizedKeys {
         if check_permissions {
             let meta = fs::metadata(path)?;
             let mode = meta.mode() & 0o777;
+            let euid = rustix::process::geteuid().as_raw();
+            if meta.uid() != 0 && meta.uid() != euid {
+                return Err(NetError::InsecurePermissions {
+                    path: path.to_path_buf(),
+                    reason: "authorized_keys must be owned by root or the service user".into(),
+                });
+            }
             if mode & 0o022 != 0 {
                 return Err(NetError::InsecurePermissions {
                     path: path.to_path_buf(),
@@ -95,6 +159,12 @@ impl AuthorizedKeys {
         self.by_name.contains_key(name)
     }
 
+    pub fn names(&self) -> Vec<String> {
+        let mut names: Vec<_> = self.by_name.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
     pub fn len(&self) -> usize {
         self.by_fp.len()
     }
@@ -104,13 +174,20 @@ impl AuthorizedKeys {
     }
 }
 
-pub fn parse_authorized_line(line: &str, path: &Path, line_no: usize) -> Result<KeyEntry, NetError> {
+pub fn parse_authorized_line(
+    line: &str,
+    path: &Path,
+    line_no: usize,
+) -> Result<KeyEntry, NetError> {
     let fields: Vec<&str> = line.split_whitespace().collect();
-    if fields.len() != 3 {
+    if !(3..=4).contains(&fields.len()) {
         return Err(NetError::TrustParse {
             path: path.to_path_buf(),
             line: line_no,
-            message: format!("expected 3 fields (algorithm fingerprint name), found {}", fields.len()),
+            message: format!(
+                "expected 3 or 4 fields (algorithm fingerprint name [expires=YYYY-MM-DD]), found {}",
+                fields.len()
+            ),
         });
     }
     let algorithm = KeyAlgorithm::from_pub_tag(fields[0]).ok_or_else(|| NetError::TrustParse {
@@ -128,16 +205,49 @@ pub fn parse_authorized_line(line: &str, path: &Path, line_no: usize) -> Result<
         line: line_no,
         message: e.to_string(),
     })?;
+    let expires = fields
+        .get(3)
+        .map(|field| {
+            field
+                .strip_prefix("expires=")
+                .filter(|date| parse_date(date).is_some())
+                .ok_or_else(|| NetError::TrustParse {
+                    path: path.to_path_buf(),
+                    line: line_no,
+                    message: "expected expiration in expires=YYYY-MM-DD format".into(),
+                })
+                .map(ToOwned::to_owned)
+        })
+        .transpose()?;
     Ok(KeyEntry {
         name: fields[2].to_string(),
         algorithm,
         fingerprint,
+        expires,
     })
 }
 
 /// Validate and atomically append a public key line to `authorized_keys`.
 pub fn authorize_key_in_file(path: &Path, line: &str) -> Result<KeyEntry, NetError> {
-    let entry = parse_authorized_line(line.trim(), path, 1)?;
+    authorize_key_in_file_with_expiry(path, line, None)
+}
+
+pub fn authorize_key_in_file_with_expiry(
+    path: &Path,
+    line: &str,
+    expires: Option<&str>,
+) -> Result<KeyEntry, NetError> {
+    let raw = line.trim();
+    let with_expiry = match expires {
+        Some(expires) if raw.split_whitespace().count() == 3 => format!("{raw} expires={expires}"),
+        Some(_) => {
+            return Err(NetError::Key(
+                "public key line already contains an expiration".into(),
+            ));
+        }
+        None => raw.to_string(),
+    };
+    let entry = parse_authorized_line(&with_expiry, path, 1)?;
     let existing = if path.exists() {
         fs::read_to_string(path)?
     } else {
@@ -163,13 +273,46 @@ pub fn authorize_key_in_file(path: &Path, line: &str) -> Result<KeyEntry, NetErr
         new_content.push('\n');
     }
     new_content.push_str(&format!(
-        "{} {} {}\n",
+        "{} {} {}{}\n",
         entry.algorithm.pub_tag(),
         entry.fingerprint,
-        entry.name
+        entry.name,
+        entry
+            .expires
+            .as_ref()
+            .map(|d| format!(" expires={d}"))
+            .unwrap_or_default()
     ));
     atomic_write(path, new_content.as_bytes())?;
     Ok(entry)
+}
+
+pub fn remove_key_in_file(path: &Path, name: &str) -> Result<bool, NetError> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let existing = fs::read_to_string(path)?;
+    let parsed = AuthorizedKeys::parse(&existing, path)?;
+    if !parsed.contains_name(name) {
+        return Ok(false);
+    }
+    let mut kept = Vec::new();
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty()
+            && !trimmed.starts_with('#')
+            && trimmed.split_whitespace().nth(2) == Some(name)
+        {
+            continue;
+        }
+        kept.push(line);
+    }
+    let mut out = kept.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    atomic_write(path, out.as_bytes())?;
+    Ok(true)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -198,7 +341,10 @@ impl KnownHosts {
                 return Err(NetError::TrustParse {
                     path: path.to_path_buf(),
                     line: line_no,
-                    message: format!("expected 3 fields (host:port algorithm fingerprint), found {}", fields.len()),
+                    message: format!(
+                        "expected 3 fields (host:port algorithm fingerprint), found {}",
+                        fields.len()
+                    ),
                 });
             }
             let host_port = fields[0].to_ascii_lowercase();
@@ -295,6 +441,19 @@ impl KnownHosts {
 
     pub fn hosts(&self) -> HashSet<String> {
         self.entries.keys().cloned().collect()
+    }
+
+    pub fn permission_warning(path: &Path) -> Option<String> {
+        let meta = fs::metadata(path).ok()?;
+        let mode = meta.mode() & 0o777;
+        if mode & 0o022 == 0 {
+            None
+        } else {
+            Some(format!(
+                "known_hosts is writable by group or others (mode {mode:04o}); run chmod go-w {}",
+                path.display()
+            ))
+        }
     }
 }
 

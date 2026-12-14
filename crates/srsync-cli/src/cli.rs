@@ -12,7 +12,7 @@ use crate::exit::CliError;
 #[command(
     name = "srsync",
     version,
-    about = "Post-quantum QUIC file synchronisation tool for Linux and macOS",
+    about = "Post-quantum QUIC file synchronization tool for Linux and macOS",
     args_conflicts_with_subcommands = true,
     subcommand_negates_reqs = true
 )]
@@ -163,6 +163,14 @@ pub enum KeySubcommand {
         pub_line: String,
         #[arg(long, default_value = "/etc/srsync/authorized_keys")]
         file: PathBuf,
+        #[arg(long)]
+        expires: Option<String>,
+    },
+    /// Revoke a client key by its authorized_keys name
+    Revoke {
+        name: String,
+        #[arg(long, default_value = "/etc/srsync/authorized_keys")]
+        file: PathBuf,
     },
 }
 
@@ -193,6 +201,12 @@ pub struct SyncArgs {
     pub group: bool,
     #[arg(short = 'X', long)]
     pub xattrs: bool,
+    #[arg(long)]
+    pub preserve_suid: bool,
+    #[arg(long)]
+    pub safe_links: bool,
+    #[arg(long = "xattr-namespace", action = clap::ArgAction::Append)]
+    pub xattr_namespaces: Vec<String>,
     #[arg(short = 'H', long)]
     pub hard_links: bool,
 
@@ -303,6 +317,8 @@ pub struct SyncArgs {
     #[arg(long)]
     pub host_fingerprint: Option<String>,
     #[arg(long)]
+    pub require_pq_host: bool,
+    #[arg(long)]
     pub port: Option<u16>,
     #[arg(short = '4', conflicts_with = "ipv6")]
     pub ipv4: bool,
@@ -387,7 +403,10 @@ pub fn extract_ordered_filters(matches: &ArgMatches) -> Result<Vec<FilterRule>, 
             }),
             RawFilter::File(action, path) => {
                 let text = std::fs::read_to_string(&path).map_err(|e| {
-                    CliError::usage(format!("failed to read filter file {}: {e}", path.display()))
+                    CliError::usage(format!(
+                        "failed to read filter file {}: {e}",
+                        path.display()
+                    ))
                 })?;
                 rules.extend(parse_filter_file(&text, action));
             }

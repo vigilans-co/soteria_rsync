@@ -167,12 +167,7 @@ impl StatsCollector {
         }
     }
 
-    pub fn build_side_stats(
-        &self,
-        role: Role,
-        location: &str,
-        net: Option<NetStats>,
-    ) -> SideStats {
+    pub fn build_side_stats(&self, role: Role, location: &str, net: Option<NetStats>) -> SideStats {
         let wall = self.started.elapsed();
         let wall_ns = wall.as_nanos() as u64;
         let (end_u, end_s, peak_rss) = rusage_stats();
@@ -181,11 +176,7 @@ impl StatsCollector {
         let pipeline = self
             .meters
             .lock()
-            .map(|g| {
-                g.iter()
-                    .map(|m| m.snapshot(location, wall_ns))
-                    .collect()
-            })
+            .map(|g| g.iter().map(|m| m.snapshot(location, wall_ns)).collect())
             .unwrap_or_default();
         let first_errors = self
             .first_errors
@@ -415,8 +406,9 @@ pub fn attribute_bottleneck(
     {
         return BottleneckVerdict {
             label: "REQUEST LATENCY",
-            detail: "small-file batches dominate and concurrency hit --jobs while workers were idle."
-                .into(),
+            detail:
+                "small-file batches dominate and concurrency hit --jobs while workers were idle."
+                    .into(),
             suggestion: "Try: more --jobs.".into(),
         };
     }

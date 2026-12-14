@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
-use std::fs::{self, File};
-use std::io::{self, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -109,13 +110,109 @@ impl FlightRecorder {
         if lines.is_empty() {
             return Ok(None);
         }
-        let path = std::env::temp_dir().join(format!("srsync-debug-{}.log", std::process::id()));
-        let mut f = File::create(&path)?;
+        let directory = flight_recorder_directory()?;
+        let mut created = None;
+        for _ in 0..8 {
+            let path = directory.join(format!(
+                "srsync-debug-{}-{}.log",
+                std::process::id(),
+                random_suffix()?
+            ));
+            match open_private_file(&path, true) {
+                Ok(file) => {
+                    created = Some((path, file));
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let Some((path, mut f)) = created else {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not allocate a unique flight-recorder file",
+            ));
+        };
         for line in lines {
             writeln!(f, "{line}")?;
         }
         Ok(Some(path))
     }
+}
+
+fn flight_recorder_directory() -> io::Result<PathBuf> {
+    let preferred = if cfg!(target_os = "macos") {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|home| home.join("Library/Logs/srsync"))
+    } else {
+        std::env::var_os("XDG_STATE_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .map(|state| state.join("srsync"))
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .map(|home| home.join(".local/state/srsync"))
+            })
+    };
+    let fallback =
+        std::env::temp_dir().join(format!("srsync-{}", rustix::process::geteuid().as_raw()));
+    for candidate in preferred.into_iter().chain(std::iter::once(fallback)) {
+        if secure_log_directory(&candidate).is_ok() {
+            return Ok(candidate);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "no safe directory is available for flight-recorder logs",
+    ))
+}
+
+fn secure_log_directory(path: &Path) -> io::Result<()> {
+    match fs::create_dir_all(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let metadata = directory.metadata()?;
+    if !metadata.file_type().is_dir() || metadata.uid() != rustix::process::geteuid().as_raw() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "flight-recorder directory is not an owned directory",
+        ));
+    }
+    directory.set_permissions(fs::Permissions::from_mode(0o700))
+}
+
+fn random_suffix() -> io::Result<String> {
+    let mut random = [0u8; 16];
+    File::open("/dev/urandom")?.read_exact(&mut random)?;
+    Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn open_private_file(path: &Path, create_new: bool) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options
+        .write(true)
+        .append(!create_new)
+        .create(!create_new)
+        .create_new(create_new)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    let file = options.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "log path must be a regular file",
+        ));
+    }
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    Ok(file)
 }
 
 struct FlightVisitor {
@@ -167,7 +264,9 @@ pub fn build_log_filter(debug_topics: Option<&str>, verbose_level: u8) -> EnvFil
                 continue;
             }
             if t.eq_ignore_ascii_case("all") {
-                parts.push("srsync=debug,srsync_net=debug,srsync_engine=debug,quinn=debug".to_string());
+                parts.push(
+                    "srsync=debug,srsync_net=debug,srsync_engine=debug,quinn=debug".to_string(),
+                );
             } else if t.contains('=') {
                 parts.push(t.to_string());
             } else if t == "quic" {
@@ -206,7 +305,7 @@ pub fn init_logging(
         {
             let _ = fs::create_dir_all(parent);
         }
-        if let Ok(file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        if let Ok(file) = open_private_file(path, false) {
             let file_arc = Arc::new(Mutex::new(file));
             let make = move || FileLogGuard(file_arc.clone());
             if log_json {
@@ -275,5 +374,29 @@ impl Write for FileLogGuard {
         } else {
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::open_private_file;
+    use std::fs;
+    use std::io;
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    #[test]
+    fn private_log_file_is_mode_600_and_does_not_follow_symlinks() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("private.log");
+        drop(open_private_file(&path, false)?);
+        assert_eq!(fs::metadata(&path)?.mode() & 0o777, 0o600);
+
+        let target = directory.path().join("target");
+        fs::write(&target, b"unmodified")?;
+        let link = directory.path().join("link.log");
+        symlink(&target, &link)?;
+        assert!(open_private_file(&link, false).is_err());
+        assert_eq!(fs::read(target)?, b"unmodified");
+        Ok(())
     }
 }

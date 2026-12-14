@@ -21,7 +21,9 @@ pub mod codec {
 
 /// Identifies one entry of the file list for the lifetime of a session. Assigned by the sender.
 /// `FileId(0)` is the transfer root (the destination directory itself).
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+#[derive(
+    Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default,
+)]
 pub struct FileId(pub u64);
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -55,9 +57,7 @@ pub struct ChunkParams {
 
 impl ChunkParams {
     pub fn for_size(size: u64) -> Self {
-        let avg = (size / 8192)
-            .next_power_of_two()
-            .clamp(16 << 10, 1 << 20) as u32;
+        let avg = (size / 8192).next_power_of_two().clamp(16 << 10, 1 << 20) as u32;
         Self {
             min: avg / 4,
             avg,

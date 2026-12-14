@@ -29,7 +29,10 @@ impl CliError {
         Self {
             code,
             message: message.into(),
-            fatal: code != EXIT_OK && code != EXIT_PARTIAL && code != EXIT_VANISHED && code != EXIT_MAX_DELETE,
+            fatal: code != EXIT_OK
+                && code != EXIT_PARTIAL
+                && code != EXIT_VANISHED
+                && code != EXIT_MAX_DELETE,
         }
     }
 
@@ -70,7 +73,9 @@ pub fn map_net_error(err: NetError, pub_line_hint: Option<&str>) -> CliError {
         NetError::Unauthorized => {
             let mut msg = "the server does not authorise this key".to_string();
             if let Some(line) = pub_line_hint {
-                msg.push_str(&format!("\nAdd this line to the server's authorized_keys:\n  {line}"));
+                msg.push_str(&format!(
+                    "\nAdd this line to the server's authorized_keys:\n  {line}"
+                ));
             }
             CliError::new(EXIT_AUTH, msg)
         }
@@ -87,7 +92,9 @@ pub fn map_net_error(err: NetError, pub_line_hint: Option<&str>) -> CliError {
         NetError::InsecurePermissions { path, reason } => {
             CliError::new(EXIT_AUTH, format!("{}: {reason}", path.display()))
         }
-        NetError::ConnectTimeout(h) => CliError::new(EXIT_TIMEOUT, format!("connection timed out to {h}")),
+        NetError::ConnectTimeout(h) => {
+            CliError::new(EXIT_TIMEOUT, format!("connection timed out to {h}"))
+        }
         NetError::Connect(m) => CliError::new(EXIT_NET, m),
         other => CliError::new(EXIT_AUTH, other.to_string()),
     }
@@ -112,7 +119,7 @@ pub fn map_engine_error(err: EngineError, pub_line_hint: Option<&str>) -> CliErr
             CliError::new(EXIT_IO, format!("{op} {path}: {source}"))
         }
         EngineError::PathError(m) => CliError::new(EXIT_PATH, m),
-        EngineError::Cancelled => CliError::new(EXIT_INTERRUPTED, "interrupted"),
+        EngineError::Canceled => CliError::new(EXIT_INTERRUPTED, "interrupted"),
     }
 }
 

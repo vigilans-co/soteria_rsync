@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use srsync_net::*;
 use srsync_proto::Link;
@@ -23,6 +23,7 @@ fn identity_generation_reload_and_permissions() {
 
         let fp_str = fp.to_string();
         assert_eq!(Fingerprint::parse(&fp_str).unwrap(), fp);
+        assert_eq!(Fingerprint::parse(&fp.grouped()).unwrap(), fp);
         assert!(fp.short().ends_with('…'));
 
         // Save, refuse overwrite without force, load, fail on loose perms
@@ -65,7 +66,11 @@ fn trust_store_parsing_and_mutations() {
     authorize_key_in_file(&auth_path, &line1).unwrap();
     // Newly created authorized_keys must pass strict permission checks even under umask 0002.
     let mode_new = std::fs::metadata(&auth_path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode_new & 0o022, 0, "authorized_keys must not be group/other writable: {mode_new:04o}");
+    assert_eq!(
+        mode_new & 0o022,
+        0,
+        "authorized_keys must not be group/other writable: {mode_new:04o}"
+    );
     assert!(AuthorizedKeys::load_file(&auth_path, true).is_ok());
 
     // Pre-existing 0640 mode (e.g. root:srsync /etc/srsync/authorized_keys) must be preserved.
@@ -88,7 +93,10 @@ fn trust_store_parsing_and_mutations() {
     authorize_key_in_file(&auth_path, &id3.public_line("deploy")).unwrap();
     let mode_fixed = std::fs::metadata(&auth_path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode_fixed, 0o644);
-    assert_eq!(AuthorizedKeys::load_file(&auth_path, true).unwrap().len(), 3);
+    assert_eq!(
+        AuthorizedKeys::load_file(&auth_path, true).unwrap().len(),
+        3
+    );
 
     // World-writable fails permission check
     std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o666)).unwrap();
@@ -100,9 +108,17 @@ fn trust_store_parsing_and_mutations() {
     // Malformed lines are hard errors
     assert!(AuthorizedKeys::parse("only_two fields", &auth_path).is_err());
     assert!(AuthorizedKeys::parse("bad-alg SHA256:aaa bob", &auth_path).is_err());
-    let dup_name = format!("{line1}\n{} {} alice@laptop\n", id2.algorithm.pub_tag(), id2.fingerprint());
+    let dup_name = format!(
+        "{line1}\n{} {} alice@laptop\n",
+        id2.algorithm.pub_tag(),
+        id2.fingerprint()
+    );
     assert!(AuthorizedKeys::parse(&dup_name, &auth_path).is_err());
-    let dup_fp = format!("{line1}\n{} {} bob\n", id1.algorithm.pub_tag(), id1.fingerprint());
+    let dup_fp = format!(
+        "{line1}\n{} {} bob\n",
+        id1.algorithm.pub_tag(),
+        id1.fingerprint()
+    );
     assert!(AuthorizedKeys::parse(&dup_fp, &auth_path).is_err());
 
     // known_hosts
@@ -127,6 +143,71 @@ fn trust_store_parsing_and_mutations() {
     assert!(kh2.lookup(&hp).is_none());
 
     assert!(KnownHosts::parse("bad line", &kh_path).is_err());
+
+    std::fs::set_permissions(&kh_path, std::fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(KnownHosts::permission_warning(&kh_path).is_some());
+}
+
+#[test]
+fn expiring_keys_are_parsed_removed_and_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("authorized_keys");
+    let expired = Identity::generate(KeyAlgorithm::MlDsa65).unwrap();
+    let future = Identity::generate(KeyAlgorithm::Ed25519).unwrap();
+    authorize_key_in_file_with_expiry(&path, &expired.public_line("expired"), Some("2000-01-01"))
+        .unwrap();
+    authorize_key_in_file_with_expiry(&path, &future.public_line("future"), Some("2999-12-31"))
+        .unwrap();
+    let keys = AuthorizedKeys::load_file(&path, true).unwrap();
+    assert!(
+        keys.lookup(&expired.fingerprint())
+            .unwrap()
+            .is_expired_at(SystemTime::now())
+    );
+    assert!(
+        !keys
+            .lookup(&future.fingerprint())
+            .unwrap()
+            .is_expired_at(SystemTime::now())
+    );
+    assert!(
+        AuthorizedKeys::parse(
+            &format!("{} expires=2025-02-30", expired.public_line("bad-date")),
+            &path
+        )
+        .is_err()
+    );
+
+    let policy = AuthorizedPolicy::new(
+        Arc::new(RwLock::new(Arc::new(keys))),
+        Arc::new(RwLock::new(MinIdentity::Any)),
+    );
+    assert!(!policy.is_trusted(&expired.fingerprint(), expired.algorithm));
+    assert!(policy.is_trusted(&future.fingerprint(), future.algorithm));
+    assert!(remove_key_in_file(&path, "expired").unwrap());
+    assert!(!remove_key_in_file(&path, "expired").unwrap());
+    assert!(
+        AuthorizedKeys::load_file(&path, true)
+            .unwrap()
+            .lookup(&expired.fingerprint())
+            .is_none()
+    );
+}
+
+#[test]
+fn host_trust_can_require_ml_dsa_identity() {
+    let fingerprint = Identity::generate(KeyAlgorithm::Ed25519)
+        .unwrap()
+        .fingerprint();
+    let trust = HostTrust::tofu().with_require_pq(true);
+    assert!(!trust.is_trusted(&fingerprint, KeyAlgorithm::Ed25519));
+    assert_eq!(trust.recorded(), Some((fingerprint, KeyAlgorithm::Ed25519)));
+}
+
+#[test]
+fn daemon_minimum_identity_defaults_to_ml_dsa65() {
+    assert!(MinIdentity::default().allows(KeyAlgorithm::MlDsa65));
+    assert!(!MinIdentity::default().allows(KeyAlgorithm::Ed25519));
 }
 
 #[tokio::test]
@@ -148,7 +229,11 @@ async fn pq_mutual_tls_quic_handshake_auth_retry_and_scan() {
 
     let tuning = TransportTuning::default();
     let srv_cfg = server_config(&server_id, policy, &tuning).unwrap();
-    let srv_ep = bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0), Some(srv_cfg)).unwrap();
+    let srv_ep = bind(
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+        Some(srv_cfg),
+    )
+    .unwrap();
     let port = srv_ep.local_addr().unwrap().port();
 
     // Server task with QUIC Retry address validation enabled
@@ -271,10 +356,14 @@ async fn pq_mutual_tls_quic_handshake_auth_retry_and_scan() {
     }
 
     // 5. scan_host works even without authorization
-    let (scanned_alg, scanned_fp) =
-        scan_host("127.0.0.1", port, AddressFamily::V4Only, Duration::from_secs(5))
-            .await
-            .unwrap();
+    let (scanned_alg, scanned_fp) = scan_host(
+        "127.0.0.1",
+        port,
+        AddressFamily::V4Only,
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap();
     assert_eq!(scanned_alg, KeyAlgorithm::MlDsa65);
     assert_eq!(scanned_fp, server_id.fingerprint());
 

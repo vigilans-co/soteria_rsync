@@ -2,13 +2,13 @@
 
 | | |
 |---|---|
-| **Status** | Design specification, ready for implementation. No production code exists yet. |
+| **Status** | Implemented reference architecture; deployment behavior and deferred items are tracked in §19 and `THREAT_MODEL_STRIDE.md`. |
 | **Binary** | `srsync` (one executable: client, daemon and key tooling) |
 | **Platforms** | Linux (x86_64, aarch64) and macOS (Apple Silicon, Intel) |
 | **Input** | [`INITIAL_ANALYSIS.md`](INITIAL_ANALYSIS.md) |
-| **Audience** | The engineer or LLM implementing the tool. Section 18 is the build order. |
+| **Audience** | Maintainers and implementers. Sections 18–19 record the original milestone plan and current verification limits. |
 
-`srsync` is a file synchroniser in the spirit of `rsync`: it makes a destination tree equal to a
+`srsync` is a file synchronizer in the spirit of `rsync`: it makes a destination tree equal to a
 source tree while sending as little data as possible. It is **not** a clone. It keeps the handful of
 `rsync` flags people actually type, drops SSH and the 1996 wire protocol, and replaces them with
 QUIC, hybrid post-quantum TLS 1.3, content-defined chunking and BLAKE3.
@@ -19,7 +19,7 @@ QUIC, hybrid post-quantum TLS 1.3, content-defined chunking and BLAKE3.
 
 * **Normative words.** MUST / MUST NOT / SHOULD are used in the RFC 2119 sense. Anything stated
   with MUST is part of the contract and has (or needs) a test.
-* **Code snippets** come in two kinds, and each one is labelled:
+* **Code snippets** come in two kinds, and each one is labeled:
   * **`[verified]`** — compiled and executed on 2026-12-09 against the exact crate versions in
     §4.2 (Linux x86_64, rustc 1.100.1). Copy these; their API usage is known to be correct.
   * **`[sketch]`** — shows the intended shape (types, signatures, control flow). Names and
@@ -42,7 +42,7 @@ QUIC, hybrid post-quantum TLS 1.3, content-defined chunking and BLAKE3.
 3. **Quantum-safe by default.** Confidentiality always uses hybrid `X25519MLKEM768`; identities
    default to ML-DSA-65. No dependency on OpenSSH or any external binary.
 4. **One self-contained binary, two platforms.** Same protocol and feature set on Linux and
-   macOS, including syncing *between* them (case folding, Unicode normalisation, uid/gid mapping).
+   macOS, including syncing *between* them (case folding, Unicode normalization, uid/gid mapping).
 5. **Observable.** A progress display that is on by default, a verbose/debug mode that explains
    every decision, and an end-of-run statistics report that quantifies the gain and names the
    bottleneck.
@@ -85,14 +85,14 @@ QUIC, hybrid post-quantum TLS 1.3, content-defined chunking and BLAKE3.
 | D5 | **No 0-RTT.** | 0-RTT data is replayable; a sync request is not idempotent enough (`--delete`). Resumption with 1-RTT is still allowed. | 0-RTT for read-only pulls (later, maybe). |
 | D6 | **Receiver-driven transfers.** The sender streams the file list; the receiver decides and *requests* each file on its own bidirectional stream. | Maps one file to one QUIC stream: no head-of-line blocking, natural concurrency limit, per-file cancellation. Same flow whether the receiver is the client or the server. | Sender-driven push (needs an extra negotiation round trip per file). |
 | D7 | **FastCDC (v2020) + BLAKE3** replaces rsync's rolling checksum. Chunk identity = BLAKE3 truncated to 128 bit; file integrity = full BLAKE3-256 of the content. | Insert/delete resilient, single pass, SIMD speed, cryptographic integrity. Verified in a reference implementation (§8.6). | Rolling Adler-32 + MD5 (weak, two passes), fixed-size blocks (no shift resistance). |
-| D8 | **Always rebuild into a temp file, verify, then `rename`.** Reflink-and-patch is an optimisation added later behind the same verification. | A reader of the destination never sees a half-written file; a crash never corrupts the old version. | In-place update by default. |
+| D8 | **Always rebuild into a temp file, verify, then `rename`.** Reflink-and-patch is an optimization added later behind the same verification. | A reader of the destination never sees a half-written file; a crash never corrupts the old version. | In-place update by default. |
 | D9 | **Small files are batched**: many files per stream. | Removes the per-file round trip that dominates rsync on small-file trees. | One stream per file for everything. |
 | D10 | **Module-rooted remote paths** (`host:module/path`), as in rsync daemon mode. The first component of every remote path is the name of a directory the daemon's administrator exported; the rest is relative to it. Fully specified in §3.3. | There is no login shell and no remote user, so nothing else would bound what a key can reach. A key is granted access to named directory roots; confinement is enforced with fd-relative, no-follow path resolution. | Arbitrary absolute remote paths (`host:/any/path`): they would need per-key Unix accounts or a path ACL language to be safe. |
 | D11 | **Sensible defaults instead of rsync's.** A bare `srsync src/ dst/` is recursive and preserves symlinks, permissions and mtimes (`-rlpt`). `-a` adds owner and group. | rsync without `-a` silently produces a destination that re-transfers on the next run. | Mirroring rsync's bare defaults. |
 | D12 | **rsync-style filter rules** (`--exclude`/`--include`, ordered, first match wins). | The muscle memory worth keeping. | gitignore semantics (last match wins) as the primary model. |
 | D13 | **`postcard` for message bodies, hand-written length-prefixed framing, raw bytes for file data.** | Compact varint encoding with a stable 1.0 wire format; file data never passes through serde. | protobuf (build step), bincode (format churn across majors). |
 | D14 | **Blocking file I/O on threads** (`pread`/`pwrite`), no `mmap`, no `io_uring` in v1. | Identical on both platforms; `mmap` turns a concurrent truncate into `SIGBUS`; `tokio-uring` has been unmaintained since 2024. | `mmap` reads, `tokio-uring`. |
-| D15 | **Events are data.** Engine code emits serialisable `Event`s; the remote side forwards them. Progress, verbose output and statistics are three consumers of the same stream. | The UI is identical for push and pull even though decisions are made on different machines. | Separate ad-hoc progress messages per direction. |
+| D15 | **Events are data.** Engine code emits serializable `Event`s; the remote side forwards them. Progress, verbose output and statistics are three consumers of the same stream. | The UI is identical for push and pull even though decisions are made on different machines. | Separate ad-hoc progress messages per direction. |
 | D16 | Default port **UDP 8730**, ALPN **`srsync/1`**. | 873 is rsync's TCP port; 8730 is unprivileged and easy to remember. | 873/udp (privileged), 4433 (collides with QUIC demos). |
 | D17 | Congestion control **CUBIC** by default, **BBR** selectable. | quinn's BBR is still marked experimental; make it one flag away and decide the default with benchmarks (§17). | BBR by default without data. |
 
@@ -114,14 +114,14 @@ The client always initiates the connection. Independently of who connected, each
 
 Engine code is written against roles, never against "client" or "server". The only
 client-specific code is connection setup, the terminal UI and the final report; the only
-daemon-specific code is the accept loop, authorisation and service integration.
+daemon-specific code is the accept loop, authorization and service integration.
 
 ```
                  client host                                         daemon host
  ┌───────────────────────────────────────┐          ┌───────────────────────────────────────┐
  │ srsync (CLI)                          │          │ srsync serve                          │
  │  ┌────────────┐   ┌────────────────┐  │          │  ┌────────────────┐  ┌────────────┐   │
- │  │ Reporters  │◄──│   Event hub    │◄─┼── E ─────┼──│  Event sink    │  │ Authoriser │   │
+ │  │ Reporters  │◄──│   Event hub    │◄─┼── E ─────┼──│  Event sink    │  │ Authorizer │   │
  │  │ progress   │   └───────▲────────┘  │          │  └───────▲────────┘  │ modules    │   │
  │  │ verbose    │           │           │          │          │           └─────┬──────┘   │
  │  │ stats      │   ┌───────┴────────┐  │          │  ┌───────┴────────┐        │          │
@@ -149,7 +149,7 @@ client                                                    daemon
   │ ◄─ ServerHello, cert(host key), CertificateVerify ───── │   client checks fingerprint (known_hosts / TOFU)
   │ ── cert(client key), CertificateVerify, Finished ─────► │   daemon checks fingerprint (authorized_keys)
   │                                                         │
-  │ ══ C: Hello{direction, module, path, options} ════════► │   authorise module, apply policy
+  │ ══ C: Hello{direction, module, path, options} ════════► │   authorize module, apply policy
   │ ◄═ C: HelloAck{caps, session_id, limits} ══════════════ │
   │                                                         │
   │      sender ── L: Dir, Dir, Dir, … End ──► receiver     │   list is streamed while it is being walked
@@ -202,7 +202,7 @@ no syntax with which it could name `/etc` or `/srv/other`.
 
 | | rsync over SSH | rsync daemon | `srsync` |
 |---|---|---|---|
-| The client is | a Unix user on the server | anonymous, or a name in a secrets file | a key, identified by fingerprint, labelled with a name |
+| The client is | a Unix user on the server | anonymous, or a name in a secrets file | a key, identified by fingerprint, labeled with a name |
 | A remote path names | any path that user can reach | `module/path` | `module/path` |
 | What bounds the client | the Unix permissions of that user | the module directory (optionally `chroot`) | the module directory, the module's `allow` list and policy, and the permissions of the daemon's account |
 
@@ -216,7 +216,7 @@ administrator, that no protocol message can change.
 | # | Layer | Question | Decided by | When | On failure |
 |---|---|---|---|---|---|
 | 1 | Authentication | Is this key known at all? | `authorized_keys` | inside the TLS handshake (§5.7) | handshake rejected, exit 5 |
-| 2 | Authorisation | May this key use this module? | the module's `allow` list | on `Hello` (§13.3) | `module not available`, exit 5 — the same answer whether the module is missing or forbidden |
+| 2 | Authorization | May this key use this module? | the module's `allow` list | on `Hello` (§13.3) | `module not available`, exit 5 — the same answer whether the module is missing or forbidden |
 | 3 | Policy | May it do *this* in the module? | `read_only`, `allow_delete` | on `Hello` (§13.3) | `module is read-only` / `--delete is not allowed on this module`, exit 5 |
 | 4 | Confinement | Does every path stay inside the module? | `SafeRoot` (§9.2) | on every filesystem access of the session | the offending path fails; nothing outside the module is opened |
 | 5 | Operating system | May the daemon's account do it? | Unix permissions, the service sandbox (§13.4) | on every system call | ordinary I/O error for that entry |
@@ -230,14 +230,14 @@ runs once; it is the only way the session can reach the filesystem at all.
 
 1. **Parse (client, §12.2).** `~/photos/` contains a `/` before any `:` → local.
    `nas:backup/photos/2026/` → remote: host `nas`, module `backup`, path `photos/2026`,
-   trailing slash. The path is normalised lexically (`//` and `.` removed); a `..` component, a
+   trailing slash. The path is normalized lexically (`//` and `.` removed); a `..` component, a
    leading `/`, or a missing module name is a usage error (exit 1) before any packet is sent.
 2. **Connect (§5, §6).** `nas` is looked up in `config.toml`, then in DNS. Mutual authentication
    completes; the daemon now knows the session belongs to the key named `alice@laptop`.
 3. **Ask (§7.3).** The client sends
    `Hello { direction: Push, module: "backup", paths: [{ path: b"photos/2026", trailing_slash: true }], options: { delete: true, … } }`.
-4. **Authorise (daemon, §13.3).** The daemon re-validates the syntax of the module name and the
-   path (it does not trust the client's normalisation), finds the module, finds `alice@laptop`
+4. **Authorize (daemon, §13.3).** The daemon re-validates the syntax of the module name and the
+   path (it does not trust the client's normalization), finds the module, finds `alice@laptop`
    in its `allow` list, and checks the policy: a push needs `read_only = false`, `--delete`
    needs `allow_delete = true`.
 5. **Open the root (§9.2).** The daemon opens `/srv/backup` once and keeps the directory file
@@ -264,7 +264,7 @@ runs as the sender with one `SourceSpec` per requested path, and step 4 requires
    (case-sensitive).
 3. The path inside a module is relative, `/`-separated, and consists of components that each
    satisfy §7.7 (not empty, not `.`, not `..`, no NUL, at most 1,024 bytes). The empty path is
-   the module's root directory. The client normalises what the user typed; the daemon accepts
+   the module's root directory. The client normalizes what the user typed; the daemon accepts
    only the normal form and answers anything else with `Abort{Protocol}`.
 4. The daemon MUST NOT follow a symlink on behalf of a client: not in an intermediate component
    of a path, not in its last component, not while walking a tree. This holds even when the
@@ -276,12 +276,12 @@ runs as the sender with one `SourceSpec` per requested path, and step 4 requires
 7. The module's root directory belongs to the administrator: a client can fill it, but cannot
    delete, rename or replace it, and cannot set its mode, owner, timestamps or extended
    attributes (§13.3).
-8. Authorisation and policy are evaluated before the first filesystem access of the session,
+8. Authorization and policy are evaluated before the first filesystem access of the session,
    and again for every running session when the configuration is reloaded (§13.3, "Reload").
 
 #### 3.3.6 Consequences and limits
 
-* **No arbitrary remote paths.** A directory must be exported before anyone can synchronise
+* **No arbitrary remote paths.** A directory must be exported before anyone can synchronize
   with it. The closest thing to `host:/absolute/path` is a module whose `path` is `/`; the
   daemon accepts it and logs a warning at start-up, because confinement then means nothing.
 * **Symlinked directories cannot be traversed in a remote path.** If `current` is a symlink to
@@ -338,7 +338,7 @@ runs as the sender with one `SourceSpec` per requested path, and step 4 requires
 | `SafeRoot`: opening the root, the no-follow walk, `locate` | §9.2 |
 | How a relative path becomes the source or destination of a transfer | §8.3, §13.3 |
 | `[[module]]` configuration, defaults and validation | §13.2 |
-| Authorisation order, messages, listing, reload | §13.3, §13.5 |
+| Authorization order, messages, listing, reload | §13.3, §13.5 |
 | Running the daemon so that the operating system backs the module boundary | §13.4 |
 | Tests that hold all of the above in place | §15 |
 
@@ -396,14 +396,14 @@ Versions are the ones the `[verified]` snippets were run against. Pin them in th
 | Hashing | `blake3` | 1.8 | `rayon` feature for `update_rayon` on large buffers |
 | Data parallelism | `rayon` | 1.12 | Signature hashing |
 | Compression | `zstd` | 0.14 | Synchronous streaming API |
-| Serialisation | `serde` 1, `postcard` 1.2 | | `postcard` with `use-std` |
+| Serialization | `serde` 1, `postcard` 1.2 | | `postcard` with `use-std` |
 | CLI | `clap` | 4.6 | `derive` |
 | Progress | `indicatif` | 0.18 | |
 | Logging | `tracing` 0.1, `tracing-subscriber` 0.3 | | `env-filter`, `json` |
 | Syscalls | `rustix` 1.1, `libc` 0.2 | | `rustix` for the portable set, `libc` for `clonefile`, `getattrlistbulk` |
 | Sockets | `socket2` | 0.6 | UDP buffer sizes, dual-stack |
 | Filters | `globset` | 0.4 | Pattern compilation for rsync-style rules |
-| Names | `unicode-normalization` | 0.1 | NFC keys on normalisation-insensitive filesystems |
+| Names | `unicode-normalization` | 0.1 | NFC keys on normalization-insensitive filesystems |
 | Extended attributes | `xattr` | 1.7 | |
 | Config | `toml` | 1.2 | |
 | Errors | `thiserror` 2 (libraries), `anyhow` 1 (binary) | | |
@@ -487,7 +487,7 @@ benchmark in §17.
 | Local unprivileged user on either host | Races symlinks into the tree during a sync | All receiver writes are fd-relative with `O_NOFOLLOW`; temp files are created `O_EXCL` with mode `0600` |
 
 Out of scope: a compromised endpoint (malware as the same user), traffic analysis (file sizes
-and counts are visible as packet timing and volume), and denial of service by an authorised key
+and counts are visible as packet timing and volume), and denial of service by an authorized key
 beyond the configured limits.
 
 ### 5.2 Identities and key files
@@ -618,7 +618,7 @@ separated by runs of spaces or tabs. A malformed line is a **hard error** naming
 number — a trust file that is half-understood is worse than one that fails loudly.
 
 **`authorized_keys`** (daemon side) — who may connect. The format is identical to the `.pub`
-file, so authorising a client is `cat identity.pub >> authorized_keys`:
+file, so authorizing a client is `cat identity.pub >> authorized_keys`:
 
 ```
 # /etc/srsync/authorized_keys
@@ -868,9 +868,9 @@ holds the connection.
 `srsync key scan HOST` uses the same `Tofu` policy with a freshly generated, throw-away client
 identity. The server rejects that identity, but in TLS 1.3 the client has verified and recorded
 the server's certificate before the rejection arrives, which is all `scan` needs. It therefore
-works from a machine that is not authorised, and doubles as a reachability check.
+works from a machine that is not authorized, and doubles as a reachability check.
 
-### 5.7 Daemon-side authentication and authorisation
+### 5.7 Daemon-side authentication and authorization
 
 1. **Authentication** happens in `verify_client_cert`: unknown fingerprint → the handshake fails.
    In TLS 1.3 the client considers the handshake complete *before* the server has judged the
@@ -881,11 +881,11 @@ works from a machine that is not authorised, and doubles as a reachability check
    ```
 
    `0x131` is QUIC's `CRYPTO_ERROR` base `0x100` plus TLS alert 49 `access_denied` (observed with
-   the pinned crates). The client MUST map exactly this code to: *"the server does not authorise
+   the pinned crates). The client MUST map exactly this code to: *"the server does not authorize
    this key — add the following line to its authorized_keys: …"* and exit with code 5.
 2. **Identification:** after the handshake the daemon calls `peer_fingerprint(&conn)`, looks up
    the `KeyEntry`, and attaches `key.name` to the session's log span.
-3. **Authorisation** happens on `Hello`: the requested module must exist, list the key's name (or
+3. **Authorization** happens on `Hello`: the requested module must exist, list the key's name (or
    `*`) in `allow`, and permit the requested direction and options (`read_only`, `allow_delete`).
    Failure → `Abort{code: PermissionDenied}`. The message for "no such module" and "not allowed"
    is deliberately identical so module names cannot be probed. The module model is explained in
@@ -893,7 +893,7 @@ works from a machine that is not authorised, and doubles as a reachability check
 
 ### 5.8 Handshake cost
 
-Loopback measurements with the pinned crates (unoptimised build, one stream with a 5-byte echo):
+Loopback measurements with the pinned crates (unoptimized build, one stream with a 5-byte echo):
 
 | Identity | Client → server | Server → client | Notes |
 |---|---|---|---|
@@ -1106,26 +1106,32 @@ which is how the statistics report can say *which* stage was the bottleneck.
   partial files are reused as delta bases, a retry resumes where the previous attempt stopped.
   The statistics report covers all attempts and lists each one.
 
-### 6.8 Address validation
+### 6.8 Address validation and admission control
 
 ```rust
-// srsync-cli/src/daemon/accept.rs
-// [verified] remote_address_validated / retry / refuse; [sketch] the surrounding bookkeeping
+// srsync-cli/src/daemon/server.rs [control-flow sketch matching the implementation]
 while let Some(incoming) = endpoint.accept().await {
-    if require_address_validation && !incoming.remote_address_validated() {
+    if !incoming.remote_address_validated() {
         let _ = incoming.retry(); // stateless: the client must echo a token from its real address
         continue;
     }
-    if sessions.len() >= max_connections {
-        incoming.refuse();
+    let cfg = state.current_config()?;
+    if !state.allow_ip(incoming.remote_address().ip(), cfg.per_ip_rate, cfg.per_ip_burst) {
+        audit_handshake_failure("per-IP rate limit exceeded");
         continue;
     }
-    tokio::spawn(handle_connection(incoming, ctx.clone()));
+    let permit = state.handshake_slots.try_acquire_owned()?;
+    tokio::spawn(handle_connection(incoming, ctx.clone(), permit));
 }
 ```
 
-Retry costs one round trip per connection and removes the daemon's usefulness as a UDP
-amplifier, so it is on by default (`require_address_validation = true`).
+Retry costs one round trip per connection and prevents unauthenticated source-address spoofing.
+It is unconditional and cannot be disabled by configuration. The semaphore limits concurrent
+QUIC handshakes; the bounded per-IP token bucket applies after address validation. After the
+handshake authenticates a key, the daemon counts the session against `max_sessions` and
+`max_sessions_per_key` before reading the opening control request, so `ListModules` is counted too.
+The opening `Hello` deadline is 15 seconds. The handshake semaphore, IP buckets and key counters
+are process-local; they are not shared across multiple daemon processes.
 
 ### 6.9 Reserved: several connections per session
 
@@ -1527,17 +1533,16 @@ Violations are answered with `Abort{Limit}` (or `Protocol`). All are enforced be
 | `ChunkParams` | 1 KiB ≤ min ≤ avg ≤ max ≤ 16 MiB |
 | Filter rules | 4,096 rules, 4 KiB per pattern |
 | Concurrent transfer streams | `HelloAck.max_transfer_streams` |
-| Time from handshake to `Hello` | 120 s |
+| Time from handshake to `Hello` | 15 s |
 
-The `Hello` deadline is generous on purpose: the client's trust-on-first-use prompt (§5.6)
-happens after the handshake and before `Hello`, and a human has to answer it. The connection is
-already authenticated at that point, so the wait cannot be abused by strangers.
+The client pauses progress output while waiting for TOFU consent and reconnects if this deadline
+expires before `Hello`; unauthenticated connections are still bounded by handshake admission.
 
 ### 7.8 Evolution rules
 
 * New message variants are **appended** to enums (postcard encodes the variant index); existing
   variants and field orders never change within a protocol version.
-* A new optional behaviour gets a capability bit and is used only if present in `HelloAck.caps`.
+* A new optional behavior gets a capability bit and is used only if present in `HelloAck.caps`.
 * A change that an old peer cannot ignore bumps `PROTOCOL_VERSION`; peers keep supporting
   `MIN_PROTOCOL..=PROTOCOL_VERSION`. The ALPN token changes only if framing itself changes.
 * An unknown enum variant is a protocol error. There is no "skip unknown frame" mechanism;
@@ -1555,18 +1560,30 @@ already authenticated at that point, so the wait cannot be abused by strangers.
 pub struct SessionCtx {
     pub link: Arc<dyn Link>,
     pub options: Arc<SessionOptions>,
+    pub receive_policy: Arc<ReceivePolicy>,
     pub caps: u64,
     pub fs: Arc<dyn PlatformFs>,
     pub events: EventSink,          // §11.1
-    pub stats: Arc<StatsCollector>, // §11.5
+    pub stats: StatsCollector,      // §11.5
     pub cancel: CancellationToken,  // first Ctrl-C, SIGTERM, Abort from the peer
     pub tuning: EngineTuning,       // jobs, io_threads, thresholds (Appendix A)
+}
+
+pub struct ReceivePolicy {
+    pub allow_suid: bool,
+    pub xattr_namespaces: Option<Vec<String>>,
+    pub force_uid: Option<u32>,
+    pub force_gid: Option<u32>,
+    pub symlinks: SymlinkPolicy,
+    pub append_only: bool,
+    pub max_file_size: Option<u64>,
+    pub max_partial_age: Option<Duration>,
 }
 
 /// Walk `sources`, stream the list, serve transfer requests until `Finished` arrives.
 pub async fn run_sender(ctx: SessionCtx, sources: Vec<SourceSpec>) -> Result<SideStats, EngineError>;
 
-/// Consume the list, decide, request, apply, delete, finalise; then send `Finished`.
+/// Consume the list, decide, request, apply, delete, and finalize; then send `Finished`.
 pub async fn run_receiver(ctx: SessionCtx, dest: DestSpec) -> Result<SideStats, EngineError>;
 ```
 
@@ -1641,7 +1658,7 @@ validation is a `FileError` for that file — never a session abort.
                        [apply worker] 1 thread per active transfer: (zstd) ─► frames ─► temp file,
                            │           verify, set metadata, rename (§8.7)
                            ▼
-                       [dir finaliser] bottom-up: owner, mode, mtime of completed directories
+                       [dir finalizer] bottom-up: owner, mode, mtime of completed directories
                        [deleter]       after End and all transfers (§8.10)
                            ▼
                        Control::Finished
@@ -1691,8 +1708,8 @@ For each source entry `S` and the destination entry `D` with the matching name (
 | file | file | same size and mtime (within `--modify-window`) | **Up to date** — metadata only if mode/owner/xattrs differ |
 | file | file | otherwise | **Update** — batch if small; delta if `S.size ≥ 256 KiB` and not `--whole-file`; else whole |
 | file | dir, symlink, special | | **Replace** — remove `D`, then Create. A non-empty directory is removed only with `--delete`; otherwise this entry fails (exit 23) |
-| dir | absent | | `mkdir` with mode `S.mode \| 0700`; final mode at directory finalisation |
-| dir | dir | | keep; metadata at directory finalisation |
+| dir | absent | | `mkdir` with mode `S.mode \| 0700`; final mode at directory finalization |
+| dir | dir | | keep; metadata at directory finalization |
 | dir | not a dir | | unlink `D`, then `mkdir` |
 | symlink | symlink, same target | | up to date (mtime via `utimensat(AT_SYMLINK_NOFOLLOW)`) |
 | symlink | anything else | | create under a temp name, `rename` over `D` |
@@ -1705,7 +1722,7 @@ Modifiers, applied before the table:
 * `--size-only`: "same size" is enough for *up to date*.
 * `--checksum`: "same size" files are never up to date by quick check. Small ones go into a
   batch with `have = BLAKE3(D)`, large ones through delta, where an all-matching result is
-  detected without rewriting the file (§8.7, lazy materialisation).
+  detected without rewriting the file (§8.7, lazy materialization).
 * `--min-size` / `--max-size`: files outside the range are skipped (and are not deletion
   candidates).
 * A local copy (`srsync a/ b/`) implies `--whole-file` unless `--no-whole-file` is given.
@@ -1953,7 +1970,7 @@ fn apply_file(job: &FileJob, frames: &mut FrameReader, fs: &dyn PlatformFs) -> R
 }
 ```
 
-**Lazy materialisation.** As long as the operations received so far are `Copy` operations that
+**Lazy materialization.** As long as the operations received so far are `Copy` operations that
 reproduce basis 0 (the existing destination file) from offset 0 without a gap, nothing is
 written. If the stream ends in that state with the full length, the file is *unchanged* and only
 metadata is fixed up — this is how `--checksum` and "mtime changed, content did not" avoid
@@ -1975,7 +1992,7 @@ the basis into the temp file (feeding the hasher) and normal processing continue
 Hard links (`-H`): an entry with `hard_link_to` is not transferred; once the target is
 installed, `linkat` to a temp name and `renameat`.
 
-**Directory finalisation.** A directory's owner, mode and mtime are applied when its listing is
+**Directory finalization.** A directory's owner, mode and mtime are applied when its listing is
 complete and all its children (including sub-directories) are finished — bottom-up, because
 creating a child changes the parent's mtime. With `--fsync`, the directory is `fsync`ed then.
 
@@ -2294,13 +2311,14 @@ relative symlink leaving the module, a symlink `inside -> a`, and a symlink *to*
   replaced through the session, because no operation ever names it relative to a parent.
 * `validate_name` and `split_relative` are the only functions that turn peer bytes into path
   components, on both sides and for every message. `split_relative` is strict by design; the
-  lenient normaliser lives in the client's operand parser (§12.2) and nowhere else.
+  lenient normalizer lives in the client's operand parser (§12.2) and nowhere else.
 * The receiver keeps an LRU cache of open directory fds keyed by directory `FileId`, so each
   entry costs one `openat`, not one per path component. Capacity 256; raise `RLIMIT_NOFILE` to
   the hard limit at start-up.
-* On Linux ≥ 5.6, `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` MAY replace the loop for a
-  whole relative path. It is an optimisation with identical semantics; the component walk is the
-  portable baseline and MUST remain available (macOS, older kernels, seccomp filters).
+* On Linux, each component open first uses `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
+  RESOLVE_NO_MAGICLINKS)`. On `ENOSYS`, `EPERM`, `EINVAL` or `E2BIG` it falls back to the existing
+  fd-relative `openat(O_NOFOLLOW)` component walk. macOS uses the component walk directly. Other
+  errors (including a symlink/beneath violation) are not retried through a weaker path.
 * The same code is used for the *source* tree on the sender: a file id resolves to
   (root fd, components), then `openat(…, O_NOFOLLOW)`.
 * **Every other operation follows the same shape:** obtain the parent directory descriptor
@@ -2316,7 +2334,7 @@ apart, which is why module confinement needs no special cases in the engine.
 
 | | Root opened from | Relative path comes from |
 |---|---|---|
-| Daemon | `module.path` of the authorised module (§13.3) | `Hello.paths`, split with `split_relative` |
+| Daemon | `module.path` of the authorized module (§13.3) | `Hello.paths`, split with `split_relative` |
 | Client or local copy | the operand itself when it ends in `/`, otherwise its parent directory — both opened normally, following symlinks, because the local user typed them | nothing, or the operand's last component |
 
 ```rust
@@ -2343,7 +2361,7 @@ File names are byte strings on the wire and in memory.
 | Validation | §7.7. Violations by the peer are protocol errors; violations found on the local disk cannot happen |
 | Non-UTF-8 names | Fine Linux → Linux. On a macOS destination the filesystem rejects them (`EILSEQ`): per-entry error "name not representable", exit 23 |
 | Case-insensitive destination (APFS default) | See matching below |
-| Normalisation-insensitive destination (APFS, HFS+) | See matching below |
+| Normalization-insensitive destination (APFS, HFS+) | See matching below |
 | Reserved names | `.*.srsync-tmp`, `.*.srsync-partial` (§8.9) |
 
 **Matching source names to destination names.** The receiver probes the destination root once
@@ -2352,8 +2370,8 @@ It then derives a **match key** for every name:
 
 | Destination filesystem | Key |
 |---|---|
-| case-sensitive, normalisation-sensitive (ext4, XFS, Btrfs, case-sensitive APFS) | the bytes |
-| normalisation-insensitive | NFC of the name (bytes if not valid UTF-8) |
+| case-sensitive, normalization-sensitive (ext4, XFS, Btrfs, case-sensitive APFS) | the bytes |
+| normalization-insensitive | NFC of the name (bytes if not valid UTF-8) |
 | case-insensitive | lower-cased NFC of the name |
 
 For one directory the receiver builds `key → destination entry` from its own `read_dir`, then
@@ -2362,7 +2380,7 @@ looks up each source entry by key.
 * Equal keys with different bytes (`Makefile` vs `makefile`, NFC vs NFD) are **the same file**.
   It is compared and updated in place; no delete-and-recreate loop on the next run.
 * **Collision:** two *source* entries of one directory with the same key cannot both exist on
-  that destination. The first in byte order is synchronised; each further one produces
+  that destination. The first in byte order is synchronized; each further one produces
   `Event::Error{NameCollision}` naming both, is skipped, and the run exits 23. Nothing is
   silently overwritten.
 * The probe result is assumed to hold for the whole destination tree. (Per-directory `casefold`
@@ -2370,7 +2388,7 @@ looks up each source entry by key.
 
 ### 9.4 Reflink and the clone-and-patch strategy (after v1)
 
-D8 says v1 always rebuilds. The following optimisation is specified now so the apply code is
+D8 says v1 always rebuilds. The following optimization is specified now so the apply code is
 shaped for it:
 
 ```rust
@@ -2595,7 +2613,7 @@ The three user-facing reports are three consumers of one data source (D15).
 // srsync-proto/src/event.rs [sketch]
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum Event {
-    Phase(Phase),                    // Connecting, Handshake, Scanning, Transferring, Deleting, Finalising, Done
+    Phase(Phase),                    // Connecting, Handshake, Scanning, Transferring, Deleting, Finalizing, Done
     Connected(Box<ConnInfo>),        // peer address, fingerprints, identity algorithm, handshake time, RTT
     Decision(Box<Decision>),         // one per source entry; built only at EventLevel::Debug
     Item(Box<Item>),                 // one per entry that was created, updated, or had metadata changed
@@ -2677,7 +2695,7 @@ impl EventSink {
 
 ### 11.2 Progress report (on by default)
 
-| `--progress=` | Behaviour | Chosen by `auto` when |
+| `--progress=` | Behavior | Chosen by `auto` when |
 |---|---|---|
 | `bar` | Live multi-line display on stderr, 10 Hz | stderr is a terminal |
 | `plain` | One summary line every `--progress-interval` (default 5 s) plus a final line | — (opt-in for logs and CI) |
@@ -2855,10 +2873,10 @@ tracing::trace!(target: "srsync::delta", chunks = 5, "signature built");
 with `remote:`. The daemon's `forward_logs` setting caps what a client may request (§13.2).
 
 **Flight recorder.** A `tracing` layer keeps the last 4,096 records at `DEBUG` in a ring buffer,
-whatever the terminal verbosity. When the process ends with a failure that is not a per-file
-error (exit 2, 10, 11, 12, 30) or panics, the buffer is written to
-`$TMPDIR/srsync-<session>.log` and the path is printed. The first failed run is therefore
-already debuggable; nobody has to reproduce a flaky WAN failure with `-vvv`.
+whatever the terminal verbosity. On an eligible failure the client writes a random exclusive
+`0600` file beneath `$XDG_STATE_HOME/srsync` (Linux), `~/Library/Logs/srsync` (macOS), or a
+per-UID temporary fallback. Explicit `--log-file` paths are opened without following symlinks.
+The path is printed when a dump is written.
 
 ### 11.4 Statistics report
 
@@ -2965,7 +2983,7 @@ With `--stats`:
 ════════════════════════════════ srsync statistics ════════════════════════════════
 Result        completed · 0 errors · 0 warnings                              exit 0
 Session       3f9a1c07 · push · laptop → nas.example.net:8730 [backup/photos]
-Elapsed       3m 12.4s   connect 0.21s · scan 4.1s · transfer 3m 05s · delete 0.2s · finalise 2.9s
+Elapsed       3m 12.4s   connect 0.21s · scan 4.1s · transfer 3m 05s · delete 0.2s · finalize 2.9s
 
 Files
   scanned              1,204,331 files · 88,112 dirs · 412.6 GiB
@@ -2988,7 +3006,7 @@ Data reduction                                                      ── perfo
 
 Throughput
   wire                   12.2 MiB/s average · 14.2 MiB/s peak
-  effective               2.14 GiB/s (source bytes synchronised per second)
+  effective               2.14 GiB/s (source bytes synchronized per second)
   files                  6,260 examined/s · 33 transferred/s
 
 Network (QUIC)
@@ -3095,7 +3113,7 @@ JSON report always carries the raw numbers so a human can disagree with the verd
 ### 12.1 Shape
 
 ```
-srsync [OPTIONS] SRC... DEST            synchronise (the default command)
+srsync [OPTIONS] SRC... DEST            synchronize (the default command)
 srsync ls HOST:[MODULE[/PATH]]          list modules, or a remote directory
 srsync serve [--config FILE] [--check]  run the daemon (§13)
 srsync keygen [--type T] [-f FILE] [--name NAME] [--force]
@@ -3186,7 +3204,7 @@ relative order is recovered with `ArgMatches::indices_of` and merged into one `V
 | Client config | `<dir>/config.toml` | `--config` |
 | Daemon config | `/etc/srsync/srsyncd.toml` | `srsync serve --config` |
 | Daemon identity | `/etc/srsync/host.key`, `host.pub` | `server.host_key` |
-| Authorised keys | `/etc/srsync/authorized_keys` | `server.authorized_keys` |
+| Authorized keys | `/etc/srsync/authorized_keys` | `server.authorized_keys` |
 
 **Remote operand syntax**
 
@@ -3210,7 +3228,7 @@ scp-like = ( host | "[" ipv6 "]" ) ":" [ ":" ] [ module [ "/" path ] ]
 authority= ( host | "[" ipv6 "]" ) [ ":" port ]
 host     = 1*253( ALPHA / DIGIT / "." / "_" / "-" )       ; DNS name, IPv4 literal or config alias
 module   = ( ALPHA / DIGIT ) 0*63( ALPHA / DIGIT / "." / "_" / "-" )
-path     = anything; normalised as described below
+path     = anything; normalized as described below
 local    = everything else
 ```
 
@@ -3219,7 +3237,7 @@ precedes it; an operand starting with `[` is remote only if it has the shape `[�
 else is local, so `./a:b`, `dir/a:b`, `:x` and `[draft].txt` are local files. The URL form does
 no percent-decoding: bytes are taken literally.
 
-**Normalising the path inside the module.** The client turns what the user typed into the
+**Normalizing the path inside the module.** The client turns what the user typed into the
 normal form that goes on the wire (§7.3). The transformation is purely lexical — the client
 cannot see the server's filesystem:
 
@@ -3261,7 +3279,7 @@ pub struct RemoteOperand {
     pub port: Option<u16>,
     /// `None` only for `host:` — valid for `srsync ls`, an error for a sync.
     pub module: Option<String>,
-    /// Module-relative, '/'-separated, normalised: no leading or trailing '/', no empty
+    /// Module-relative, '/'-separated, normalized: no leading or trailing '/', no empty
     /// component, no "." and no "..". Empty = the module root.
     pub path: Vec<u8>,
     /// "The contents of". Always true for the module root.
@@ -3447,7 +3465,7 @@ Rules applied to the operand list as a whole, after each operand has been parsed
 **`srsync ls`.** `ls HOST:` sends `ListModules` (§7.3) and prints name, access (`ro`/`rw`) and
 comment of each module. `ls HOST:MODULE[/PATH]` is a pull with `recursive = false` and
 `dry_run = true` in which the client prints the entries of the root listing and requests
-nothing; it needs no protocol support of its own and passes through exactly the authorisation
+nothing; it needs no protocol support of its own and passes through exactly the authorization
 and confinement of any other pull. As with rsync, `ls nas:backup/photos` shows the entry
 `photos` and `ls nas:backup/photos/` shows what is in it.
 
@@ -3529,7 +3547,7 @@ compress = true
 | `--stats-file FILE` | — | Write the JSON statistics to FILE |
 | `--debug LIST` | — | Trace the listed areas |
 | `--log-file FILE`, `--log-format text\|json` | — | Complete log to a file |
-| `--color auto\|always\|never` | auto | Honours `NO_COLOR` |
+| `--color auto\|always\|never` | auto | Honors `NO_COLOR` |
 
 Sizes accept `K`, `M`, `G`, `T` (binary multiples). Unknown options are errors (exit 1); in
 particular, rsync options that `srsync` does not implement are rejected, never ignored.
@@ -3547,12 +3565,12 @@ srsync serve
  3. raise RLIMIT_NOFILE; bind UDP socket(s); build quinn::Endpoint (§6.2)
  4. sd_notify(READY=1) under systemd; log "listening on … as <host fingerprint>"
  5. accept loop (§6.8) ─► per connection:
-       handshake (client key checked by the verifier) ─► identify key ─► enforce per-key limit
-       accept control stream ─► read Hello (120 s) ─► authorise (§13.3)
+       Retry/rate limit/semaphore ─► handshake ─► identify and count authenticated key
+       accept control stream ─► read Hello (15 s) ─► authorize (§13.3)
        open event stream ─► HelloAck ─► run_receiver (push) or run_sender (pull)
        Finished / FinishedAck ─► wait for close ─► log session summary
  6. SIGHUP   reload authorized_keys, modules and limits (not listen addresses, not the host key)
-    SIGTERM  stop accepting; Abort{Cancelled} to sessions after `shutdown_grace`; exit 0
+    SIGTERM  stop accepting; drain for 30 s, then cancel remaining sessions; exit 0
 ```
 
 One daemon process serves all sessions on one tokio runtime. Each session owns its thread pools
@@ -3560,115 +3578,87 @@ One daemon process serves all sessions on one tokio runtime. Each session owns i
 
 ### 13.2 Configuration reference
 
+This reference matches the strict parser in `srsync-cli/src/daemon/config.rs`. Unknown fields are
+errors; older sample settings such as `max_connections`, array-valued `listen`,
+`require_address_validation`, and `shutdown_grace` are not accepted. The config must be owned by
+root or the service account and must not be group/other-writable. `authorized_keys` must also be
+owned by root or the service account and not group/other-writable unless the explicit
+`server.check_key_permissions = false` escape hatch is used (not recommended).
+
 ```toml
 # /etc/srsync/srsyncd.toml
 [server]
-listen = ["[::]:8730"]                 # one or more UDP socket addresses; [::] also serves IPv4
+listen = "[::]:8730"                   # UDP address; [::] also accepts IPv4
 host_key = "/etc/srsync/host.key"
 authorized_keys = "/etc/srsync/authorized_keys"
-min_identity = "any"                   # "any" | "ml-dsa-65": refuse classical client keys
-require_address_validation = true      # QUIC Retry before the handshake (§6.8)
-max_connections = 64
-max_sessions_per_key = 4
-shutdown_grace = "30s"
+min_identity = "ml-dsa-65"             # default; use "any" only for Ed25519 client keys
+congestion = "cubic"                    # cubic | bbr
 log_level = "info"                     # error | warn | info | debug | trace
 log_format = "text"                    # text | json
-forward_logs = "info"                  # highest detail a client may pull over the event stream: off | info | debug
 
 [limits]
-max_transfer_streams = 64              # per session; advertised in HelloAck
-io_threads = 8                         # per session
-bwlimit = "0"                          # per session, bytes/s with K/M/G suffix; 0 = unlimited
-stream_window = "8M"
-connection_window = "64M"
-idle_timeout = "30s"
-congestion = "cubic"
+max_sessions = 64
+max_sessions_per_key = 8
+max_streams_per_session = 32
+idle_timeout = "60s"
+max_bw_per_session = "50M"             # optional bytes/second cap
+max_handshakes = 32                     # concurrent QUIC handshakes
+per_ip_rate = 10                        # validated new connections per second
+per_ip_burst = 20                       # token-bucket burst
 
 [[module]]
-name = "backup"                        # [A-Za-z0-9][A-Za-z0-9._-]{0,63}; the first component of remote paths
-path = "/srv/backup"                   # absolute; the directory clients are confined to (§3.3)
-comment = "Nightly backups"            # shown by `srsync ls host:`
-read_only = false                      # true: clients may pull only
-allow_delete = true                    # false: a push with --delete is refused
-allow = ["alice@laptop", "ci-runner"]  # key names from authorized_keys; ["*"] = every authorised key
-
-[[module]]
-name = "media"
-path = "/srv/media"
-read_only = true
-allow = ["*"]
+name = "backup"
+path = "/srv/backup"
+comment = "Nightly backups"
+read_only = false                      # default true
+allow_delete = false                   # default false
+max_delete = 1000                      # optional server-enforced per-session deletion cap
+owner = "daemon"                       # force receiving UID/GID to the daemon account
+allow_suid = false
+xattr_namespaces = ["user"]
+symlinks = "safe"                      # keep | safe | refuse
+append_only = false
+max_file_size = "1T"
+max_partial_age = "720h"
+max_bw = "20M"                         # optional per-module bytes/second cap
+allow = ["alice@laptop", "ci-runner"]
 ```
 
-```rust
-// srsync-cli/src/daemon/config.rs [sketch]
-#[derive(Deserialize, Debug)]
-#[serde(deny_unknown_fields)]          // a typo in a security-relevant file must not be ignored
-pub struct DaemonConfig {
-    pub server: ServerSection,
-    #[serde(default)]
-    pub limits: LimitsSection,
-    #[serde(default, rename = "module")]
-    pub modules: Vec<ModuleSection>,
-}
-
-/// One exported directory (§3.3). Nothing here is ever sent to a client except
-/// `name`, `comment` and `read_only` (as `ModuleInfo`, §7.3).
-#[derive(Deserialize, Debug, Clone)]
-#[serde(deny_unknown_fields)]
-pub struct ModuleSection {
-    pub name: String,            // required; validated with `module_name` (§12.2)
-    pub path: PathBuf,           // required; absolute
-    #[serde(default)]
-    pub comment: String,
-    #[serde(default)]
-    pub read_only: bool,         // default false
-    #[serde(default = "yes")]
-    pub allow_delete: bool,      // default true
-    pub allow: Vec<String>,      // required; key names or "*"
-}
-fn yes() -> bool { true }
-```
+`limits.max_bw_total` is rejected explicitly until a shared cross-session bandwidth bucket exists.
+The handshake limiter is applied before the QUIC handshake; per-IP token buckets are bounded and
+expire idle entries. The post-authentication key session count includes `ListModules` requests,
+not only transfers. The hello deadline is 15 seconds.
 
 **`[[module]]` reference**
 
 | Key | Required | Default | Meaning |
 |---|---|---|---|
-| `name` | yes | — | What clients write after `host:`. `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, compared case-sensitively |
-| `path` | yes | — | The directory this module exports. Absolute. Symlinks *in this path* are followed — the administrator wrote it. It is opened once per session and addressed by descriptor from then on (§9.2) |
+| `name`, `path` | yes | — | Module name follows the grammar in §12.2; path is absolute and must be an existing directory |
 | `comment` | no | empty | Free text shown by `srsync ls host:` |
-| `read_only` | no | `false` | `true`: only pulls (and `ls`) are accepted. Enforced before the session starts: on a read-only module the receiver code is never run |
-| `allow_delete` | no | `true` | `false`: a push with `--delete` or `--delete-excluded` is refused. Irrelevant for pulls, where deletion happens on the client's disk |
-| `allow` | yes | — | Names of keys in `authorized_keys` that may use the module, or `"*"` for every authorised key. An empty list is valid and admits nobody |
+| `read_only` | no | `true` | Refuse pushes; pulls and `ls` remain available |
+| `allow` | yes | — | Non-empty key-name list or `"*"`; wildcard startup/check warnings list the resolved authorized key names |
+| `allow_delete` | no | `false` | Permit client deletion on pushes; irrelevant to pulls |
+| `max_delete` | no | unlimited | Server-side cap combined with the client cap using the smaller value |
+| `append_only` | no | `false` | Skip existing non-directory entries, allow adding children to existing directories, and refuse `--delete` |
+| `max_file_size` | no | unlimited | Reject oversized listed/incoming files |
+| `max_partial_age` | no | no expiry | Remove older partial-resume files discovered during a scan |
+| `owner` | no | `"daemon"` | `"daemon"` forces receiving IDs to the service account; `"keep"` preserves sender IDs where OS permissions allow |
+| `force_uid`, `force_gid` | no | owner-derived | Override the receiving IDs set by `owner` |
+| `allow_suid` | no | `false` | Allow setuid/setgid mode bits; otherwise they are stripped |
+| `xattr_namespaces` | no | `["user"]` | Namespaces accepted for xattrs; on macOS, `user` represents all xattrs |
+| `symlinks` | no | `"safe"` for writable, `"keep"` for read-only | Keep all links, accept only non-escaping relative targets, or refuse every link |
+| `max_bw` | no | unlimited | Per-module bytes/second cap |
 
-`allow_delete` defaults to `true` because a client that may write to a module can already
-overwrite every file in it; withholding deletion by default would look like protection without
-being one. Set it to `false` for modules that are meant to accumulate (archives, log drops),
-where a stray `--delete` is the realistic accident.
+Durations accept `ms`, `s`, `m`, and `h`. A name in `allow` that is absent from `authorized_keys`
+is a warning; an empty `allow` list is an error. A failed reload keeps the previous configuration
+and logs the error; a failed start exits nonzero.
 
-**Validation** at start-up and on reload:
-
-| Condition | Result |
-|---|---|
-| Unknown key in a `[[module]]` table; `name`, `path` or `allow` missing | error |
-| `name` does not match the pattern | error |
-| Two modules with the same name, or names that differ only in letter case | error |
-| `path` not absolute, missing, or not a directory | error |
-| No `[[module]]` at all | error (a daemon that exports nothing is a configuration mistake) |
-| A name in `allow` that is not in `authorized_keys` | warning — keys can be added later |
-| `allow = []` | warning |
-| `"*"` together with other names in `allow` | warning (the names are redundant) |
-| One module's `path` inside another's, or equal to it | accepted silently when equal (the two-policies pattern of §3.3.6), warning when nested |
-| `path = "/"` | warning: confinement is meaningless for this module |
-
-A failed **reload** keeps the previous configuration and logs the error; a failed **start**
-exits non-zero.
-
-### 13.3 Authorisation
+### 13.3 Authorization
 
 This is where a key, a module name and a relative path become the right to touch one directory
-tree (layers 2 and 3 of §3.3.3). It runs once per session, on `Hello`, before any filesystem
-access, and it is split in two so that the policy half can be re-run on reload without
-reopening anything.
+tree (layers 2 and 3 of §3.3.3). Key authentication and per-key session counting happen before
+the control request; this module policy runs on `Hello` before filesystem access. The policy
+half can be re-run on reload without reopening the root.
 
 ```rust
 // srsync-cli/src/daemon/authorize.rs [sketch]
@@ -3689,8 +3679,7 @@ fn check_policy<'a>(key: &KeyEntry, hello: &Hello, cfg: &'a DaemonConfig) -> Res
     for p in &hello.paths {
         split_relative(&p.path).map_err(|_| abort(Protocol, "malformed path"))?;
     }
-    // 2. Authorisation. One answer for "no such module" and "not for you": names cannot be probed.
-    //    (The daemon's log line records which of the two it was; see the table below.)
+    // 2. Authorization. One answer for "no such module" and "not for you": names cannot be probed.
     let module = cfg
         .modules
         .iter()
@@ -3701,8 +3690,11 @@ fn check_policy<'a>(key: &KeyEntry, hello: &Hello, cfg: &'a DaemonConfig) -> Res
         if module.read_only {
             return Err(abort(PermissionDenied, "module is read-only"));
         }
-        if (hello.options.delete || hello.options.delete_excluded) && !module.allow_delete {
+        if hello.options.delete && !module.allow_delete {
             return Err(abort(PermissionDenied, "--delete is not allowed on this module"));
+        }
+        if hello.options.delete && module.append_only {
+            return Err(abort(PermissionDenied, "--delete is not allowed on an append-only module"));
         }
     }
     Ok(module)
@@ -3713,6 +3705,8 @@ pub struct Grant {
     pub module: String,          // for logs and for paths shown to the client
     pub path: PathBuf,           // module.path as it was when the grant was made; never sent
     pub root: Arc<SafeRoot>,     // opened once, here
+    pub receive_policy: ReceivePolicy,
+    pub max_delete: Option<u64>, // min(client limit, module cap)
 }
 
 fn authorize(key: &KeyEntry, hello: &Hello, cfg: &DaemonConfig) -> Result<Grant, Abort> {
@@ -3722,7 +3716,13 @@ fn authorize(key: &KeyEntry, hello: &Hello, cfg: &DaemonConfig) -> Result<Grant,
         tracing::error!(module = %module.name, path = %module.path.display(), error = %e, "cannot open module root");
         abort(AbortCode::Io, "module is not accessible")
     })?;
-    Ok(Grant { module: module.name.clone(), path: module.path.clone(), root: Arc::new(root) })
+    Ok(Grant {
+        module: module.name.clone(),
+        path: module.path.clone(),
+        root: Arc::new(root),
+        receive_policy: module.receive_policy.clone(),
+        max_delete: effective_max_delete(hello.options.max_delete, module.max_delete),
+    })
 }
 ```
 
@@ -3731,16 +3731,17 @@ learn:
 
 | # | Check | Answer to the client | Client exit | Daemon log |
 |---|---|---|---|---|
-| 1 | Module name and paths are well-formed (§7.3) | `Abort{Protocol}` | 12 | `WARN` with the key name |
-| 2 | Module exists **and** its `allow` admits the key | `Abort{PermissionDenied, "module not available"}` — identical for both causes | 5 | `INFO denied reason=unknown_module` or `reason=not_allowed` |
-| 3a | Push to a `read_only` module | `Abort{PermissionDenied, "module is read-only"}` | 5 | `INFO denied reason=read_only` |
-| 3b | Push with `delete` or `delete_excluded` where `allow_delete = false` | `Abort{PermissionDenied, "--delete is not allowed on this module"}` | 5 | `INFO denied reason=delete` |
-| 4 | Module directory can be opened | `Abort{Io, "module is not accessible"}` | 11 | `ERROR` with path and errno |
+| 1 | Module name and paths are well-formed (§7.3) | `Abort{Protocol}` | 12 | Not currently audit-logged per request |
+| 2 | Module exists **and** its `allow` admits the key | `Abort{PermissionDenied, "module not available"}` — identical for both causes | 5 | No per-request policy-denial record yet |
+| 3a | Push to a `read_only` module | `Abort{PermissionDenied, "module is read-only"}` | 5 | No per-request policy-denial record yet |
+| 3b | Push with `delete` where `allow_delete = false` | `Abort{PermissionDenied, "--delete is not allowed on this module"}` | 5 | No per-request policy-denial record yet |
+| 3c | Push with `delete` to an append-only module | `Abort{PermissionDenied, "--delete is not allowed on an append-only module"}` | 5 | No per-request policy-denial record yet |
+| 4 | Module directory can be opened | `Abort{Io, "module is not accessible"}` | 11 | Root-open failures include path and errno |
 | 5 | Each path resolves (table below) | `Abort{NotFound, …}` naming the path as `module/relative/path` | 3 | `INFO` |
-| — | All passed | `HelloAck` | — | `INFO session … module=backup direction=push started` |
+| — | All passed | `HelloAck` | — | `INFO` audit event with key, module, session ID and direction |
 
-The administrator can always tell the two causes of check 2 apart in the daemon log; the client
-cannot. A dry run is authorised exactly like the real run it stands for: `-n` does not get a
+The client cannot distinguish the two causes of check 2; per-request denial details are not yet
+written to the audit log. A dry run is authorized exactly like the real run it stands for: `-n` does not get a
 push past `read_only`.
 
 **Resolving the paths (check 5).** With the root open, each `RemotePath` is passed to
@@ -3817,15 +3818,14 @@ switching in v1.
 
 | Deployment | Runs as | Use when |
 |---|---|---|
-| Dedicated account (recommended) | user `srsync`, owning the module directories | Backups and mirrors where ownership inside the module does not matter |
-| Root | `root`, with a capability bounding set | `-o`/`-g` must reproduce arbitrary owners |
+| Dedicated account (recommended) | user `srsync`, owning the module directories | Backups and mirrors; default `owner = "daemon"` forces incoming ownership to this account |
 | Per-user | the user, as a `systemd --user` unit or LaunchAgent | Personal machines |
 
 `contrib/systemd/srsync.service` (dedicated account):
 
 ```ini
 [Unit]
-Description=srsync daemon (QUIC + post-quantum file synchronisation)
+Description=srsync daemon (QUIC + post-quantum file synchronization)
 After=network-online.target
 Wants=network-online.target
 
@@ -3839,6 +3839,11 @@ Restart=on-failure
 RestartSec=2
 LimitNOFILE=65536
 NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LimitCORE=0
+UMask=0077
+CapabilityBoundingSet=
+AmbientCapabilities=
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
@@ -3846,11 +3851,19 @@ PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=yes
+RestrictRealtime=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
 # One line per writable module path:
 ReadWritePaths=/srv/backup
 
@@ -3858,8 +3871,9 @@ ReadWritePaths=/srv/backup
 WantedBy=multi-user.target
 ```
 
-For the root deployment replace `User`/`Group` with
-`CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_FSETID`.
+Do not run the daemon as root to preserve client owners. Use `owner`, `force_uid`, or `force_gid`
+in a module policy; use `owner = "keep"` only when the daemon's OS permissions permit the
+requested ownership. Mount backup module filesystems `nosuid,nodev` where practical.
 
 `contrib/launchd/com.vigilans.srsync.plist` (macOS, system daemon):
 
@@ -3892,10 +3906,11 @@ README, not something the binary can grant itself.
 
 ### 13.5 Operations
 
-* **Logs** go to stderr (journald / the launchd log file). One `INFO` line when a session starts
-  (`session`, key name, peer address, module, direction), one when it ends (duration, files,
-  bytes, exit status), and one for every refused request with its reason (§13.3); everything
-  else is `DEBUG`. The daemon's log is the only place where a module's real `path` appears.
+* **Logs** go to stderr (journald / the launchd log file). The audit target records authenticated
+  session start/end, successful module authorization, module-list requests, and rate-limited
+  generic handshake/identity rejections. It does not yet log peer addresses, requested paths,
+  transfer totals/outcomes, or every policy-denial reason. The daemon's root-open error log is
+  the only place where a module's real `path` appears.
 * **Reload** with `systemctl reload srsync` or `kill -HUP`. Revoking a key takes effect for new
   connections immediately; sessions of that key that are already running are aborted
   (`Abort{PermissionDenied}`) on reload. Changes to modules are applied the same way: new
@@ -3924,7 +3939,7 @@ pub enum EngineError {
     #[error("timed out")]                          Timeout,
     #[error("aborted by peer: {message}")]         Peer { code: AbortCode, message: String },
     #[error("{op} {path}: {source}")]              Io { op: &'static str, path: String, #[source] source: io::Error },
-    #[error("interrupted")]                        Cancelled,
+    #[error("interrupted")]                        Canceled,
 }
 ```
 
@@ -3934,7 +3949,7 @@ pub enum EngineError {
 | 1 | Usage error (bad option, bad operand) |
 | 2 | Protocol or feature incompatibility |
 | 3 | Source or destination cannot be used (missing, not a directory, not permitted locally) |
-| 5 | Authentication or authorisation failed (host key mismatch, unknown host declined, key not authorised, module denied) |
+| 5 | Authentication or authorization failed (host key mismatch, unknown host declined, key not authorized, module denied) |
 | 10 | Network error (resolve, connect, connection lost) |
 | 11 | Fatal file I/O error (e.g. destination full) |
 | 12 | Protocol data error |
@@ -3965,12 +3980,12 @@ names the path or peer it concerns and, where there is one, the fix (for example
 | End to end | The real binary: `srsync serve` on loopback with generated keys and config; push, pull, auth failures, exit codes, report formats | `assert_cmd` |
 | Network conditions | Loss, delay, reordering, MTU 1280, address change mid-transfer | Linux network namespaces + `tc netem`; CI job marked slow |
 | Cross-platform | Linux → macOS and macOS → Linux with case collisions, NFC/NFD names, non-UTF-8 names, xattrs, uid/gid names | Two CI runners talking over a tunnel, or a nightly job on real hardware |
-| Security | Symlink escape attempts (upload a symlink, then write through it; `..` and absolute names in a hand-built list; racing a directory into a symlink), oversized frames, unauthorised keys, changed host key | Dedicated test module with a malicious peer built on `srsync-proto` |
+| Security | Symlink escape attempts (upload a symlink, then write through it; `..` and absolute names in a hand-built list; racing a directory into a symlink), oversized frames, unauthorized keys, changed host key | Dedicated test module with a malicious peer built on `srsync-proto` |
 | Modules (§3.3) | See the list below | Unit tests for the parser and `check_policy`; `SafeRoot` tests on a temp directory; end-to-end against `srsync serve` with two keys and three modules |
 
 Module tests (each is one named test; together they are the executable form of §3.3.5):
 
-1. **Operand parsing:** the table of §12.2 — every accepted form, every normalisation row, every
+1. **Operand parsing:** the table of §12.2 — every accepted form, every normalization row, every
    error with its message; a sync given `host:` and an `ls` given `host:` behave differently.
 2. **Wire strictness:** a hand-built `Hello` with each of: module name `..`, path `/etc`, path
    `a//b`, path `a/../b`, path `a/`, zero paths, two paths for a push → `Abort{Protocol}`, and
@@ -4030,12 +4045,14 @@ no `*.srsync-tmp` left behind, exit code as specified, statistics self-consisten
   `x86_64-apple-darwin`. A fully static `*-linux-musl` build is a release goal; it has to be
   proven in CI (AWS-LC and zstd both build C code) before it is promised to users.
 * **CI on every push:** `cargo fmt --check`; `cargo clippy --workspace --all-targets -- -D warnings`;
-  `cargo test --workspace` on Ubuntu and macOS; `cargo deny check` (licences, advisories,
-  duplicate crypto providers — `ring` must not appear in the tree).
+  `cargo test --workspace` on Ubuntu and macOS; `cargo deny --config scripts/deny.toml check`
+  (licenses, advisories, duplicate crypto providers — `ring` must not appear in the tree for the
+  supported Linux and macOS targets); `cargo audit`; and
+  `cargo llvm-cov --workspace --all-targets --fail-under-lines 80`.
 * **Lints** set at the workspace level: `unsafe_code = "deny"` everywhere except `srsync-fs`,
   where each `unsafe` block carries a `// SAFETY:` comment; `clippy::unwrap_used` and
   `clippy::expect_used` denied outside tests.
-* **Release artefacts:** one binary per target, `contrib/` files, SHA-256 sums, and an SBOM
+* **Release artifacts:** one binary per target, `contrib/` files, SHA-256 sums, and an SBOM
   (`cargo auditable`).
 
 ---
@@ -4084,25 +4101,26 @@ Linux → macOS.
 
 ## 18. Implementation roadmap
 
-Each milestone is mergeable on its own, keeps CI green on Linux and macOS, and ends with the
-listed acceptance checks as automated tests. Do them in order; later milestones assume the
-interfaces of earlier ones.
+This is the original implementation plan, retained for traceability rather than as an active
+checklist. M0–M8 have been implemented in the workspace; performance benchmarking, macOS
+execution, CI/release publishing, and parts of fuzzing remain incomplete as noted in §19 and
+`THREAT_MODEL_STRIDE.md`.
 
 | # | Milestone | Scope | Accepted when |
 |---|---|---|---|
 | M0 | Skeleton | Workspace, six crates, lint and CI configuration, `srsync --version` | CI green on both platforms |
 | M1 | Protocol and delta | `srsync-proto`: every type of §7, framing, limits. `srsync-delta`: §8.6 | Round-trip, property and fuzz tests of §15 pass; the scenario table of §8.6 is reproduced by a test |
 | M2 | Filesystem | `srsync-fs`: `PlatformFs` for both systems, `SafeRoot`, metadata helpers, `probe` | Symlink-escape tests fail closed (the table of §9.2, on Linux **and** macOS); `read_dir` agrees with `std::fs` on a generated tree; probe reports case-insensitivity on default APFS |
-| M3 | Local sync | `MemLink`; sender walk and list; receiver compare, batch and whole transfers, install, directory finalisation; quick check; basic progress bar and two-line summary | `srsync a/ b/` passes scenarios 1–2 of §15 locally; second run sends nothing |
-| M4 | Network | Identity, `keygen`, `key …`, trust stores, TLS + QUIC (§5, §6), `QuicLink`, remote operand parser (§12.2), minimal `serve` with modules and authorisation (§13.2, §13.3), TOFU flow | Loopback push and pull pass scenarios 1–2 with both key types; unauthorised key, wrong host key and denied module produce exit 5 with the documented messages; module tests 1–3, 6, 8, 10 and 11 of §15 |
+| M3 | Local sync | `MemLink`; sender walk and list; receiver compare, batch and whole transfers, install, directory finalization; quick check; basic progress bar and two-line summary | `srsync a/ b/` passes scenarios 1–2 of §15 locally; second run sends nothing |
+| M4 | Network | Identity, `keygen`, `key …`, trust stores, TLS + QUIC (§5, §6), `QuicLink`, remote operand parser (§12.2), minimal `serve` with modules and authorization (§13.2, §13.3), TOFU flow | Loopback push and pull pass scenarios 1–2 with both key types; unauthorized key, wrong host key and denied module produce exit 5 with the documented messages; module tests 1–3, 6, 8, 10 and 11 of §15 |
 | M5 | Observability | Event model, event stream, full progress, `-i`/`-v`/`-vv`/`-vvv`, `--debug`, `--log-file`, flight recorder, `SideStats`, `--stats` text and JSON, pipeline meters and attribution | Push and pull show identical progress and itemised output for the same change set; statistics invariants of §15 hold; JSON validates against a committed schema |
-| M6 | Delta, resume, compression | Signature pool, delta requests, lazy materialisation, partial files, `-z`, `--checksum`, `--whole-file` | Scenarios 3, 7, 10; an interrupted 1 GiB transfer resumes sending < 10% more than the missing part |
-| M7 | Deletion, filters, metadata | `--delete` family, filter rules, `--dry-run`, owner/group with name mapping, xattrs, hard links, case/normalisation matching | Scenarios 5–6, 8–9; module tests 5 and 7 of §15; Linux ↔ macOS name tests |
+| M6 | Delta, resume, compression | Signature pool, delta requests, lazy materialization, partial files, `-z`, `--checksum`, `--whole-file` | Scenarios 3, 7, 10; an interrupted 1 GiB transfer resumes sending < 10% more than the missing part |
+| M7 | Deletion, filters, metadata | `--delete` family, filter rules, `--dry-run`, owner/group with name mapping, xattrs, hard links, case/normalization matching | Scenarios 5–6, 8–9; module tests 5 and 7 of §15; Linux ↔ macOS name tests |
 | M8 | Daemon operations | Limits, `SIGHUP` reload, graceful shutdown, `sd_notify`, `contrib/` units, `--bwlimit`, `--retries`, `ls`, shell completions | Reload revokes a key without restart; module tests 4 and 9 of §15; unit files pass `systemd-analyze verify` and `plutil -lint` |
 | M9 | Performance | Benchmark harness, the experiments of §17, tuning, optional fast paths that the data justifies | A written benchmark report; defaults in Appendix A updated from it |
 | M10 | Release | Packaging, user documentation review against the implementation, external security review, fuzzing budget | Tagged release |
 
-Guidance for the implementer:
+Maintenance guidance:
 
 * Start every milestone by writing the acceptance tests; they are the definition of done.
 * Copy `[verified]` snippets as they are. Treat `[sketch]` signatures as the interface and
@@ -4122,11 +4140,12 @@ Guidance for the implementer:
   repeated deltas of large files skip the destination read.
 * **Cross-file deduplication** — a per-session chunk index so renamed or duplicated files are
   matched against each other, not only against their own old version.
-* **Passphrase-protected private keys** and hardware-backed keys.
+* **Encrypted private keys and OS keychains**, hardware-backed keys, `mlock`, and zeroization of
+  all private-key DER copies.
 * **Per-client user mapping** in the daemon (each key acts as a local account).
-* **Finer module policy** (§3.3.6): per-key rights inside one module, write-only (drop box)
-  modules, symlink munging, and following links that provably stay inside the module
-  (`openat2(RESOLVE_BENEATH)` on Linux; no portable equivalent on macOS).
+* **Additional module policy:** `backup_dir` versioning, per-key rights within one module,
+  write-only modules, symlink munging, and path traversal through links proven to remain inside
+  the module (the current receiver never follows peer-provided symlinks).
 * **NAT traversal** (QUIC hole punching) and relay support.
 * **0-RTT** for read-only, idempotent pulls.
 * **`--link-dest` / `--compare-dest`** — additional bases are already expressible in the delta
@@ -4134,6 +4153,8 @@ Guidance for the implementer:
 * **ACLs, sparse files, device nodes**, creation times and BSD flags.
 * **`io_uring`** for metadata-heavy workloads on Linux (§9.5).
 * **A metrics endpoint** for the daemon.
+* **Security verification:** add sustained cargo-fuzz targets/CI, Linux/macOS system tests,
+  adversarial-load tests, full audit records, and publish the release signing public key.
 
 ---
 
@@ -4162,12 +4183,16 @@ Guidance for the implementer:
 | `--jobs` | 8 (max 64) | §12.3 |
 | `--io-threads` | min(2 × cores, 16) | §10.1 |
 | Signature threads | min(cores, 4) | §10.1 |
-| Daemon `max_transfer_streams` | 64 | §13.2 |
+| Daemon sessions / sessions per key | 64 / 8 | §13.2 |
+| Daemon transfer streams per session | 32 | §13.2 |
+| Concurrent handshakes / per-IP rate / burst | 32 / 10 s⁻¹ / 20 | §13.2 |
+| Daemon hello deadline | 15 s | §6.8 |
+| Maximum zstd window log | 24 | §13.2 |
 | Stream / connection receive window | 8 MiB / 64 MiB | §6.3 |
 | UDP socket buffers requested | 8 MiB | §6.2 |
 | Keep-alive / idle timeout | 5 s / 30 s | §6.3 |
 | Connect timeout | 10 s per address | §6.7 |
-| `Hello` deadline | 120 s | §7.7 |
+| `Hello` deadline | 15 s | §6.8 |
 | Close wait after `FinishedAck` | 5 s | §7.3 |
 | Remote progress snapshot interval | 200 ms | §7.6 |
 | Progress redraw | 10 Hz | §11.2 |
@@ -4175,11 +4200,12 @@ Guidance for the implementer:
 | Flight recorder | 4,096 records at DEBUG | §11.3 |
 | Directory fd cache | 256 | §9.2 |
 | Module name | `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, case-sensitive | §3.3.5 |
-| Module defaults | `read_only = false`, `allow_delete = true`, `comment = ""` | §13.2 |
+| Module defaults | `read_only = true`, `allow_delete = false`, `owner = "daemon"`, `allow_suid = false`, `xattr_namespaces = ["user"]`, `comment = ""` | §13.2 |
 | Paths per `Hello` | 1 (push) / 1–1,024 (pull) | §7.7 |
 | Path component / depth | 1,024 bytes / 1,024 components | §7.7 |
 | zstd level (file data / file list) | 3 / 1 | §8.5, §7.4 |
-| Daemon `max_connections` / `max_sessions_per_key` | 64 / 4 | §13.2 |
+| Module `max_delete` | unlimited, then clamped against the client's limit | §13.2 |
+| Module max file size / partial age | unlimited / no expiry | §13.2 |
 
 ## Appendix B — What was verified, and how to repeat it
 
@@ -4192,7 +4218,7 @@ dependency upgrade; each is a few dozen lines and belongs in the test suite from
 | Generate ML-DSA-65 and Ed25519 identities with `rcgen`, reload from PKCS#8 PEM, fingerprints equal | pass; SPKI 1,974 / 44 bytes, certificate 5,476 / 286 bytes |
 | SPKI algorithm OIDs | `2.16.840.1.101.3.4.3.18` (ML-DSA-65), `1.3.101.112` (Ed25519) |
 | Mutual-TLS QUIC handshake with `kx_groups = [X25519MLKEM768]`, TLS 1.3 only, pinned verifiers, both identity types | pass |
-| Unauthorised client key | rejected; client sees `ConnectionClosed` with code `0x131` (TLS alert 49) on first read, not during `connect` |
+| Unauthorized client key | rejected; client sees `ConnectionClosed` with code `0x131` (TLS alert 49) on first read, not during `connect` |
 | Provider without `TLS13_AES_128_GCM_SHA256` | **panic** in `quinn-proto` 0.11.19 — never remove that suite |
 | `Incoming::remote_address_validated` / `retry` / `refuse` | pass; handshake succeeds through a Retry |
 | Dual-stack `[::]` listener built with `socket2` + `Endpoint::new`, reached by an IPv4 client | pass |
@@ -4209,4 +4235,4 @@ dependency upgrade; each is a few dozen lines and belongs in the test suite from
 Not verified here, and therefore the first things to prove during implementation: anything on
 macOS (including the errno of the `SafeRoot` walk, expected to be `ELOOP`); `rustix`/`libc`
 filesystem calls other than those of `SafeRoot`; the daemon-side module code of §13.3, which is
-a sketch; behaviour under packet loss; throughput of any kind.
+a sketch; behavior under packet loss; throughput of any kind.

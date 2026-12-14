@@ -4,15 +4,13 @@
 
 A modern rsync replacement in Rust over QUIC with Post-Quantum Cryptography (PQC).
 
-The command is **`srsync`**. It synchronises directory trees between machines (and locally),
+The command is **`srsync`**. It synchronizes directory trees between machines (and locally),
 sending only what changed, over an encrypted QUIC connection whose key exchange is hybrid
 post-quantum (`X25519MLKEM768`) and whose identities are ML-DSA-65 keys by default. It runs on
 Linux and macOS, needs no SSH, and is a single binary that is client, server and key tool.
 
-> **Project status: design complete, implementation in progress.**
-> This README documents the interface specified in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
-> Until the implementation milestones listed there land, treat the commands and outputs below as
-> the specification of how `srsync` behaves, not as a description of a released binary.
+> **Project status: implemented.** The README describes current client and daemon behavior;
+> release artifacts and deployment settings still need to be prepared for your platform.
 
 ## Contents
 
@@ -21,7 +19,7 @@ Linux and macOS, needs no SSH, and is a single binary that is client, server and
 3. [Quick start](#3-quick-start)
 4. [Concepts](#4-concepts)
 5. [Creating and managing keys](#5-creating-and-managing-keys)
-6. [Synchronising files](#6-synchronising-files)
+6. [Synchronizing files](#6-synchronizing-files)
 7. [Progress, verbose output and statistics](#7-progress-verbose-output-and-statistics)
 8. [Running srsync as a service](#8-running-srsync-as-a-service)
 9. [Client configuration](#9-client-configuration)
@@ -30,7 +28,7 @@ Linux and macOS, needs no SSH, and is a single binary that is client, server and
 12. [Troubleshooting](#12-troubleshooting)
 13. [Security notes](#13-security-notes)
 14. [Building, testing and releasing](#14-building-testing-and-releasing)
-15. [Documentation and licence](#15-documentation-and-licence)
+15. [Documentation and license](#15-documentation-and-license)
 
 ---
 
@@ -78,31 +76,36 @@ builds, running the test suite, linting, coverage and release packaging, see
 Goal: push `~/photos` from a laptop to `/srv/backup/photos` on a server called
 `nas.example.net`.
 
-**On the server**
+**On the server (Linux quick start; see section 8 for platform-specific service setup)**
 
 ```sh
 # 1. A place for configuration and a key for the server
-sudo install -d -m 0755 /etc/srsync
-sudo srsync keygen -f /etc/srsync/host.key --name nas.example.net
+sudo useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin srsync
+sudo install -d -o root -g srsync -m 0750 /etc/srsync
+sudo install -d -o srsync -g srsync -m 0750 /srv/backup
+sudo srsync keygen -o /etc/srsync/host.key --name nas.example.net
+sudo chown srsync:srsync /etc/srsync/host.key /etc/srsync/host.pub
 #    → prints:  srsync-ml-dsa-65 SHA256:X32wA+Moha9Yj+/R6xv+CGZEhaB2kj6bOOh8JXhfNv4 nas.example.net
 
-# 2. A directory to serve, and a configuration that exports it as module "backup"
-sudo install -d -m 0750 /srv/backup
+# 2. A configuration that exports the directory as module "backup"
 sudo tee /etc/srsync/srsyncd.toml >/dev/null <<'EOF'
 [server]
-listen = ["[::]:8730"]
+listen = "[::]:8730"
 host_key = "/etc/srsync/host.key"
 authorized_keys = "/etc/srsync/authorized_keys"
 
 [[module]]
 name = "backup"
 path = "/srv/backup"
+read_only = false
+allow_delete = false
 allow = ["*"]
 EOF
-sudo touch /etc/srsync/authorized_keys
+sudo chmod 0640 /etc/srsync/srsyncd.toml
+sudo install -o root -g srsync -m 0640 /dev/null /etc/srsync/authorized_keys
 
 # 3. Try it in the foreground first (Ctrl-C to stop); section 8 turns it into a service
-sudo srsync serve --config /etc/srsync/srsyncd.toml
+sudo -u srsync srsync serve --config /etc/srsync/srsyncd.toml
 ```
 
 **On the laptop**
@@ -113,16 +116,17 @@ srsync keygen
 #    → prints:  srsync-ml-dsa-65 SHA256:La9YBln9Qj3K1co07ATjOcmJqLaUvfrtKO0GHfdSxGQ alice@laptop
 ```
 
-**On the server again** — authorise the laptop by pasting the line it printed:
+**On the server again** — authorize the laptop by pasting the line it printed:
 
 ```sh
 # 5.
 echo 'srsync-ml-dsa-65 SHA256:La9YBln9Qj3K1co07ATjOcmJqLaUvfrtKO0GHfdSxGQ alice@laptop' \
   | sudo tee -a /etc/srsync/authorized_keys
+sudo chmod go-w /etc/srsync/authorized_keys
 sudo pkill -HUP -x srsync          # or: sudo systemctl reload srsync
 ```
 
-**On the laptop** — synchronise:
+**On the laptop** — synchronize:
 
 ```sh
 # 6.
@@ -209,7 +213,7 @@ to local paths: `../photos/` or a symlinked directory on your own machine work a
    the administrator set them; only its modification time moves, as it does for any directory
    that gains or loses entries. `--delete` empties the root directory of what is not in the
    source but never removes the directory itself. Everything below the root is handled
-   normally. To have a directory's own permissions and times reproduced, synchronise it into
+   normally. To have a directory's own permissions and times reproduced, synchronize it into
    the module as an entry: `srsync -a photos nas:backup/` creates `backup/photos` with the
    metadata of `photos`.
 
@@ -238,9 +242,9 @@ Send the line above to the administrator of each server you want to use.
 
 | Option | Meaning |
 |---|---|
-| `--type ml-dsa-65` | Default. Post-quantum signature key (FIPS 204) |
-| `--type ed25519` | Classical key: smaller and slightly faster handshake, not quantum-safe |
-| `-f FILE` | Write the private key to `FILE` and the public line to the same path with `.pub` instead of `.key` |
+| `--algo ml-dsa-65` | Default. Post-quantum signature key (FIPS 204) |
+| `--algo ed25519` | Classical key: smaller and slightly faster handshake, not quantum-safe |
+| `-o, --output FILE` | Write the private key to `FILE` and the public line to the same path with `.pub` instead of `.key` |
 | `--name NAME` | The label in the public line (default `user@hostname`); letters, digits and `. _ @ + -` |
 | `--force` | Overwrite an existing key (the old identity is lost; every server must be told the new line) |
 
@@ -251,7 +255,7 @@ alike. Use a different key for one command with `-I FILE`, or per server in the
 ### 5.2 Create the key of a server
 
 ```sh
-sudo srsync keygen -f /etc/srsync/host.key --name nas.example.net
+sudo srsync keygen -o /etc/srsync/host.key --name nas.example.net
 ```
 
 This writes `/etc/srsync/host.key` (private) and `/etc/srsync/host.pub` (public line). If the
@@ -276,7 +280,7 @@ srsync key scan nas.example.net          # ask a running server for its public l
 
 `key scan` only *displays* what the server presents; it does not trust it.
 
-### 5.4 Authorise a client on a server
+### 5.4 Authorize a client on a server
 
 The server's `authorized_keys` file contains one public line per client that may connect:
 
@@ -292,6 +296,8 @@ the line and refuses duplicates:
 ```sh
 sudo srsync key authorize --file /etc/srsync/authorized_keys \
   'srsync-ml-dsa-65 SHA256:La9YBln9Qj3K1co07ATjOcmJqLaUvfrtKO0GHfdSxGQ alice@laptop'
+sudo srsync key authorize --file /etc/srsync/authorized_keys --expires 2027-12-31 \
+  'srsync-ml-dsa-65 SHA256:La9YBln9Qj3K1co07ATjOcmJqLaUvfrtKO0GHfdSxGQ temporary-build'
 sudo systemctl reload srsync             # Linux
 sudo launchctl kill SIGHUP system/com.vigilans.srsync   # macOS
 ```
@@ -300,6 +306,10 @@ sudo launchctl kill SIGHUP system/com.vigilans.srsync   # macOS
   modules refer to, and what appears in the server log. Names must be unique in the file.
 * The file must be owned by root (or the service account) and must not be writable by group or
   others; the server refuses to start otherwise.
+* `--expires YYYY-MM-DD` adds a UTC expiration date. An expired line remains in the file but is
+  rejected during authentication; use `key revoke NAME` to remove it.
+* `key revoke NAME --file FILE` atomically removes a key while preserving the file's owner and
+  safe permissions. Reload the daemon to withdraw active access immediately.
 * Being in `authorized_keys` lets a key *connect*. What it may *access* is decided per module
   ([section 8.1](#81-server-configuration-file)).
 
@@ -354,10 +364,11 @@ srsync key trust  nas.example.net 'SHA256:…new fingerprint…'
 
 | Task | Steps |
 |---|---|
-| Revoke a client | Delete its line from the server's `authorized_keys`; reload the service. Running sessions of that key are stopped |
+| Revoke a client | `sudo srsync key revoke NAME --file /etc/srsync/authorized_keys`, then reload the service. Running sessions of that key are stopped |
 | Replace a client key | `srsync keygen --force` on the client; replace its line on every server; reload |
-| Replace a server key | `srsync keygen -f /etc/srsync/host.key --force`; restart the service; every client runs `key forget` + `key trust` |
-| Require post-quantum client keys | `min_identity = "ml-dsa-65"` in the server configuration |
+| Replace a server key | `srsync keygen -o /etc/srsync/host.key --force`; restart the service; every client runs `key forget` + `key trust` |
+| Require post-quantum client keys | `min_identity = "ml-dsa-65"` in the server configuration (the default for new configurations) |
+| Expire a client key | Add `--expires YYYY-MM-DD` to `srsync key authorize`; keys are rejected after that UTC date |
 
 ### 5.7 Files and permissions
 
@@ -372,10 +383,12 @@ srsync key trust  nas.example.net 'SHA256:…new fingerprint…'
 
 Private keys are not passphrase-protected in this version; protect them with file permissions
 and disk encryption.
+The client warns if `known_hosts` is writable by group or others; remove those permissions with
+`chmod go-w ~/.config/srsync/known_hosts`.
 
 ---
 
-## 6. Synchronising files
+## 6. Synchronizing files
 
 ### 6.1 Synopsis
 
@@ -481,6 +494,8 @@ srsync ls nas:backup/photos/
 | `-g, --group` | off | Group |
 | `--numeric-ids` | off | Transfer uid/gid numbers as they are instead of matching users and groups by name |
 | `-X, --xattrs` | off | Extended attributes |
+| `--xattr-namespace NAMESPACE` | `user` | Repeat to allow additional namespaces when receiving with `-X` |
+| `--preserve-suid` | off | Preserve setuid/setgid bits when receiving; the server additionally requires module `allow_suid = true` for pushes |
 | `-H, --hard-links` | off | Hard links |
 
 Device files, FIFOs and sockets are skipped with a notice. ACLs and sparse-file layout are not
@@ -501,6 +516,7 @@ preserved.
 | `--partial` / `--no-partial` | on | Keep interrupted files (as `.NAME.srsync-partial`) to resume later |
 | `--fsync` | off | Force every file and directory to stable storage before reporting success |
 | `--mkpath` | off | Create all missing parent directories of the destination |
+| `--safe-links` | off | Skip received symlinks whose targets are absolute or escape the receiving root |
 | `-n, --dry-run` | off | Change nothing; report what would be done |
 
 **Deleting**
@@ -512,8 +528,10 @@ preserved.
 | `--max-delete N` | unlimited | If more than `N` entries would be removed, remove none and exit with code 25 |
 
 Safety rules that cannot be switched off: nothing is deleted if any part of the source could not
-be read; nothing outside the destination directory is ever touched; a server only honours
-`--delete` on modules configured with `allow_delete = true`.
+be read; nothing outside the destination directory is ever touched; a server only honors
+`--delete` on modules configured with `allow_delete = true`, and the server's `max_delete` module
+limit takes precedence over a larger client value. Append-only modules refuse overwrites and
+deletions, even if a client asks for `--delete`.
 
 **Connection**
 
@@ -523,6 +541,7 @@ be read; nothing outside the destination directory is ever touched; a server onl
 | `-I, --identity FILE` | `~/.config/srsync/identity.key` | Private key to authenticate with |
 | `--known-hosts FILE` | `~/.config/srsync/known_hosts` | Trust store to use |
 | `--host-fingerprint FPR` | — | Accept exactly this server key and no other |
+| `--require-pq-host` | off | Refuse an Ed25519 server identity; require ML-DSA-65 |
 | `--accept-new-host` | off | Trust a server seen for the first time without asking |
 | `--connect-timeout SECS` | 10 | Give up connecting after this long (per address) |
 | `--timeout SECS` | 30 | Give up when the connection has been silent this long |
@@ -545,7 +564,7 @@ be read; nothing outside the destination directory is ever touched; a server onl
 | `--debug LIST` | — | Trace selected areas: `auth,net,proto,scan,compare,delta,xfer,fs,filter,delete,stats` or `all` |
 | `--log-file FILE` | — | Write a complete debug log to `FILE` |
 | `--log-format text\|json` | text | Format of the log file |
-| `--color auto\|always\|never` | auto | Colours; `NO_COLOR` is honoured |
+| `--color auto\|always\|never` | auto | Colors; `NO_COLOR` is honored |
 
 Sizes accept `K`, `M`, `G`, `T` (multiples of 1024). An option that `srsync` does not know is an
 error — it is never silently ignored.
@@ -695,7 +714,7 @@ Data reduction                                                      ── perfo
 
 Throughput
   wire                   12.2 MiB/s average · 14.2 MiB/s peak
-  effective               2.14 GiB/s (source bytes synchronised per second)
+  effective               2.14 GiB/s (source bytes synchronized per second)
   files                  6,260 examined/s · 33 transferred/s
 
 Network (QUIC)
@@ -756,34 +775,39 @@ key, and gives each key access to the modules listed for it.
 
 ```toml
 [server]
-listen = ["[::]:8730"]                 # UDP addresses; "[::]" also accepts IPv4
+listen = "[::]:8730"                   # UDP address; "[::]" also accepts IPv4
 host_key = "/etc/srsync/host.key"
 authorized_keys = "/etc/srsync/authorized_keys"
-min_identity = "any"                   # "ml-dsa-65" refuses clients with classical (Ed25519) keys
-require_address_validation = true      # do not answer spoofed source addresses (costs one round trip)
-max_connections = 64                   # simultaneous clients
-max_sessions_per_key = 4               # simultaneous sessions of one client key
-shutdown_grace = "30s"                 # how long running transfers get on stop/restart
+min_identity = "ml-dsa-65"             # default; use "any" only if Ed25519 client keys are needed
+congestion = "cubic"                    # cubic | bbr
 log_level = "info"                     # error | warn | info | debug | trace
 log_format = "text"                    # text | json
-forward_logs = "info"                  # what clients using -vv may see of the server log: off | info | debug
 
-[limits]                               # per session
-max_transfer_streams = 64              # upper bound for a client's --jobs
-io_threads = 8
-bwlimit = "0"                          # e.g. "50M"; 0 = unlimited
-stream_window = "8M"                   # raise both windows for multi-gigabit long-distance links
-connection_window = "64M"
-idle_timeout = "30s"
-congestion = "cubic"                   # cubic | bbr
+[limits]
+max_sessions = 64
+max_sessions_per_key = 8
+max_streams_per_session = 32
+idle_timeout = "60s"
+max_bw_per_session = "50M"             # optional; bytes per second
+max_handshakes = 32                     # concurrent QUIC handshakes
+per_ip_rate = 10                        # new validated connections per second
+per_ip_burst = 20                       # token-bucket burst size
 
 [[module]]
 name = "backup"                        # first component of remote paths: host:backup/...
 path = "/srv/backup"
 comment = "Nightly backups"
-read_only = false                      # true = clients can only download
-allow_delete = true                    # false = --delete is refused
-allow = ["alice@laptop", "ci-runner"]  # names from authorized_keys; ["*"] = every authorised key
+read_only = false                      # defaults to true
+allow_delete = false                   # defaults to false
+max_delete = 1000                      # optional server-enforced cap per push
+owner = "daemon"                       # force receiver ownership to the srsync service account
+allow_suid = false                     # default: strip setuid/setgid bits
+xattr_namespaces = ["user"]            # default; allow only these namespaces
+symlinks = "safe"                      # keep | safe | refuse; safe is the writable-module default
+append_only = false                    # true refuses overwrites and deletions
+max_file_size = "1T"                   # optional receiver-side size cap
+max_partial_age = "720h"               # optional age limit for resumable partials
+allow = ["alice@laptop", "ci-runner"]  # key names from authorized_keys; ["*"] means all keys
 
 [[module]]
 name = "media"
@@ -793,12 +817,38 @@ allow = ["*"]
 ```
 
 Only `[server]` with `host_key` and `authorized_keys`, and at least one `[[module]]` with `name`,
-`path` and `allow`, are required; everything else has the default shown. Unknown keys in the
-file are errors. Check a file without starting the server:
+`path` and a non-empty `allow` list, are required. The sample shows the current defaults and
+optional settings. Unknown keys are errors, and `limits.max_bw_total` is explicitly rejected
+until a shared cross-session bandwidth bucket is implemented. The former `listen = ["…"]`,
+`max_connections`, `require_address_validation`, `shutdown_grace`, `forward_logs`, and old
+`[limits]` keys are not supported; remove them when upgrading. The config must be owned by root or
+the service account and must not be group/other-writable. Check a file without starting the server:
 
 ```sh
 srsync serve --config /etc/srsync/srsyncd.toml --check
 ```
+
+**Module policy reference:** `read_only` defaults to `true`; set it to `false` for a writable
+module. `allow_delete` defaults to `false`, and `max_delete` is an optional hard server-side cap
+even when a client supplies a larger `--max-delete`. `append_only = true` skips existing
+non-directory entries, allows adding children to existing directories, disables deletion, and
+rejects `--delete`. `max_file_size` caps source entries and incoming file
+streams; `max_partial_age` removes older hidden resume files during a scan. These size values use
+binary `K`, `M`, `G`, or `T` suffixes; durations accept milliseconds, seconds, minutes, or hours.
+
+`owner` accepts `"daemon"` (the default, force the daemon account's UID/GID) or `"keep"` (retain
+the sender's IDs where the daemon's OS permissions allow it). `force_uid` and `force_gid` override
+those mapped IDs. `allow_suid` defaults to `false` and strips setuid/setgid bits; enable it only for
+a trusted module and prefer a `nosuid` mount. `symlinks` is `"keep"`, `"safe"`, or `"refuse"`; the
+default is `"safe"` for writable modules and `"keep"` for read-only modules. `xattr_namespaces`
+defaults to `["user"]`; on macOS, where xattrs do not have Linux namespaces, `user` means all
+extended attributes. Every wildcard `allow = ["*"]` is printed with the resolved authorized key
+names in `serve --check` output.
+
+The per-IP settings `per_ip_rate` and `per_ip_burst` are new-connection tokens per second and the
+token-bucket burst size; `max_handshakes` limits concurrent QUIC handshakes. All default to
+positive bounded values. `max_bw_total` is rejected rather than silently ignored because shared
+cross-session bandwidth limiting is not implemented.
 
 How a server treats the paths of a module (the client's view is in
 [section 4](#4-concepts), "Rules for remote paths"):
@@ -816,13 +866,17 @@ How a server treats the paths of a module (the client's view is in
   or replace the directory itself, nor change its permissions, owner, timestamps or extended
   attributes. Create it with the owner and mode you want before the first transfer.
 
-The server reads and writes files **as the account it runs as**. Pick one of:
+The server reads and writes files **as the account it runs as**. Run it as a dedicated, unprivileged
+service account; do not run it as root. The default `owner = "daemon"` forces pushed ownership to
+that account, even when the daemon has broader privileges. `owner = "keep"` preserves the sender's
+numeric IDs only when the daemon's OS permissions permit it; `force_uid` and `force_gid` can set
+specific receiving IDs. Choose deliberately: a non-root daemon cannot generally chown to another
+user.
 
 | Run as | When |
 |---|---|
 | A dedicated account that owns the module directories (recommended) | Backups, mirrors, drop boxes |
-| root | You need `-o`/`-g` to reproduce arbitrary file owners |
-| Your own account | A personal machine |
+| Your own account | A personal machine; use `owner = "keep"` only if you need the sender's IDs |
 
 ### 8.2 Linux (systemd)
 
@@ -834,7 +888,7 @@ sudo install -d -o srsync -g srsync -m 0750 /srv/backup
 
 # 2. Server key (section 5.2), empty client list, configuration (section 8.1)
 #    Skip keygen if you already created the key in the quick start; it refuses to overwrite.
-sudo srsync keygen -f /etc/srsync/host.key --name "$(hostname -f)"
+sudo srsync keygen -o /etc/srsync/host.key --name "$(hostname -f)"
 sudo chown srsync:srsync /etc/srsync/host.key /etc/srsync/host.pub
 sudo install -o root -g srsync -m 0640 /dev/null /etc/srsync/authorized_keys
 sudoedit /etc/srsync/srsyncd.toml
@@ -856,7 +910,7 @@ srsync key scan localhost
 
 ```ini
 [Unit]
-Description=srsync daemon (QUIC + post-quantum file synchronisation)
+Description=srsync daemon (QUIC + post-quantum file synchronization)
 After=network-online.target
 Wants=network-online.target
 
@@ -870,6 +924,11 @@ Restart=on-failure
 RestartSec=2
 LimitNOFILE=65536
 NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LimitCORE=0
+UMask=0077
+CapabilityBoundingSet=
+AmbientCapabilities=
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
@@ -877,11 +936,19 @@ PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=yes
+RestrictRealtime=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
 # One line per writable module path:
 ReadWritePaths=/srv/backup
 
@@ -895,8 +962,11 @@ Notes:
   `ReadWritePaths`. A module that is missing there fails with "Read-only file system".
 * `ProtectHome=yes` hides `/home`, `/root` and `/run/user`. To export a directory below `/home`,
   change it to `ProtectHome=no` (or `read-only` for download-only modules).
-* **Running as root** (to preserve owners): remove `User=` and `Group=` and add
-  `CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_FSETID`.
+* The supplied unit runs as the dedicated account and drops all capabilities. Do not remove
+  `User=`/`Group=` or run the daemon as root to preserve file owners; use the module's `owner`,
+  `force_uid` and `force_gid` policy instead.
+* Mount backup filesystems with `nosuid,nodev` where practical. The receiver strips setuid/setgid
+  bits by default; `allow_suid = true` is a deliberate module-level exception.
 * **Per-user service:** copy the unit to `~/.config/systemd/user/`, remove `User=`, `Group=`
   and the `Protect*` lines, point `--config` at a file in your home directory, then
   `systemctl --user enable --now srsync` and `loginctl enable-linger "$USER"` so it runs while
@@ -905,12 +975,18 @@ Notes:
 ### 8.3 macOS (launchd)
 
 ```sh
+# Use an existing dedicated local service account; the plist defaults to _srsync.
 # 1. Directories, server key, client list, configuration
-sudo install -d -m 0755 /etc/srsync
-sudo srsync keygen -f /etc/srsync/host.key --name "$(hostname)"
-sudo touch /etc/srsync/authorized_keys
-sudo nano /etc/srsync/srsyncd.toml
-sudo srsync serve --config /etc/srsync/srsyncd.toml --check
+sudo install -d -o root -g wheel -m 0750 /etc/srsync
+sudo install -d -o _srsync -m 0750 /srv/backup
+sudo srsync keygen -o /etc/srsync/host.key --name "$(hostname)"
+sudo chown _srsync /etc/srsync/host.key
+sudo chmod 0600 /etc/srsync/host.key
+sudo install -o root -g wheel -m 0644 /dev/null /etc/srsync/authorized_keys
+sudoedit /etc/srsync/srsyncd.toml
+sudo chown root:wheel /etc/srsync/srsyncd.toml
+sudo chmod 0644 /etc/srsync/srsyncd.toml
+sudo -u _srsync srsync serve --config /etc/srsync/srsyncd.toml --check
 
 # 2. Launch daemon
 sudo install -o root -g wheel -m 0644 contrib/launchd/com.vigilans.srsync.plist /Library/LaunchDaemons/
@@ -949,9 +1025,10 @@ srsync key scan localhost
 
 Notes:
 
-* `UserName` is the account the server runs as. Replace `_srsync` with an account that exists on
-  your Mac and owns the module directories, or delete the two `UserName` lines to run as root.
-  The key files must be readable by that account (`sudo chown ACCOUNT /etc/srsync/host.key`).
+* `UserName` is the account the server runs as. Ensure `_srsync` exists or replace it with an
+  existing dedicated, unprivileged account that owns the module directories. The host private key
+  must be owned by that account and mode `0600`; config and `authorized_keys` may be root-owned and
+  readable, but must not be group/other-writable. Do not run the daemon as root.
 * **Full Disk Access.** macOS blocks background programs from Desktop, Documents, Downloads,
   external and network volumes. If a module lives there, add `/usr/local/bin/srsync` under
   *System Settings → Privacy & Security → Full Disk Access*. The symptom otherwise is
@@ -1008,14 +1085,17 @@ Apply this on both ends for multi-gigabit transfers. It is not needed for correc
 
 A reload applies changes to `authorized_keys`, modules and limits. Changing `listen` or the host
 key needs a restart. If a reloaded file contains an error, the server keeps the previous
-configuration and logs the problem. On stop or restart, running transfers get `shutdown_grace`
-to finish; interrupted clients can simply run their command again and resume.
+configuration and logs the problem. On stop or restart, running transfers get up to 30 seconds to
+finish; the daemon then cancels remaining sessions. Interrupted clients can run the command again
+and resume.
 
-The server writes one log line when a session starts and one when it ends:
+The daemon emits a small set of audit records (it does not yet include paths, peer addresses, or
+transfer totals):
 
 ```
-INFO session=3f9a1c07 key=alice@laptop peer=[2001:db8::77]:51034 module=backup direction=push started
-INFO session=3f9a1c07 finished status=ok duration=192.4s files=6102 bytes=11.4GiB wire=2.2GiB deleted=25 errors=0
+INFO srsync::audit key=alice@laptop session_id=3 authenticated session started
+INFO srsync::audit key=alice@laptop module=backup session_id=3 direction=Push sync session authorized
+INFO srsync::audit key=alice@laptop session_id=3 authenticated session ended
 ```
 
 ### 8.7 Upgrading the executable and restarting the service
@@ -1030,7 +1110,7 @@ new one is written, avoiding `Text file busy` while the daemon is running.
 # 1. Install the new executable
 sudo install -m 0755 target/release/srsync /usr/local/bin/srsync
 
-# 2. Restart the service (running transfers get shutdown_grace to finish)
+# 2. Restart the service (30-second drain, then cancellation)
 sudo systemctl restart srsync
 
 # 3. Verify the new binary and service status
@@ -1066,6 +1146,7 @@ jobs = 8
 progress = "auto"
 compress = false
 congestion = "cubic"
+require_pq_host = true
 
 [host.nas]                              # lets you write:  srsync src/ nas:backup/
 address = "nas.example.net"
@@ -1081,7 +1162,7 @@ compress = true
 | `SRSYNC_IDENTITY` | Private key file to use |
 | `SRSYNC_PORT` | Default server port |
 | `SRSYNC_LOG` | Same syntax as `--debug`; also read by the server |
-| `NO_COLOR` | Disable colours |
+| `NO_COLOR` | Disable colors |
 
 Shell completion: `srsync completions bash|zsh|fish` prints a completion script.
 
@@ -1095,12 +1176,12 @@ Shell completion: `srsync completions bash|zsh|fish` prints a completion script.
 | 1 | Wrong usage (unknown option, bad argument) |
 | 2 | The two sides cannot work together (protocol version, unsupported feature) |
 | 3 | A source or destination cannot be used |
-| 5 | Authentication or authorisation failed: unknown or changed server key, client key not authorised, module not permitted |
+| 5 | Authentication or authorization failed: unknown or changed server key, client key not authorized, module not permitted |
 | 10 | Network error: name resolution, connection refused or lost |
 | 11 | Fatal file error, for example the destination is full |
 | 12 | Protocol error |
 | 20 | Interrupted (Ctrl-C, SIGTERM) |
-| 23 | Some files could not be transferred; the rest was synchronised |
+| 23 | Some files could not be transferred; the rest was synchronized |
 | 24 | Some source files disappeared during the run |
 | 25 | `--max-delete` prevented the deletions |
 | 30 | Timed out during the transfer |
@@ -1137,13 +1218,13 @@ Where rsync has a code with the same meaning, the number is the same.
 
 | Symptom | Cause and fix |
 |---|---|
-| `the server does not authorise this key` (exit 5) | Your public line is not in the server's `authorized_keys`, or the service was not reloaded. The message prints the exact line to add |
+| `the server does not authorize this key` (exit 5) | Your public line is not in the server's `authorized_keys`, or the service was not reloaded. The message prints the exact line to add |
 | `module not available` (exit 5) | The module does not exist, or your key's name is not in its `allow` list. `srsync ls HOST:` shows what you may use |
 | `module is read-only` / `--delete is not allowed on this module` | Server policy: `read_only` / `allow_delete` in `srsyncd.toml` |
 | `".." is not allowed in a remote path` (exit 1) | `..` is never resolved in a remote path. Write the path without it, relative to the module: `nas:backup/b`, not `nas:backup/a/../b` ([section 4](#4-concepts)) |
 | `remote paths start with a module name, not "/"` (exit 1) | `HOST:/path` does not exist in `srsync`. Use `HOST:MODULE/PATH`; `srsync ls HOST:` shows the modules you may use |
 | `…: not a directory (symbolic links are not followed)` (exit 3) | A component of the remote path is a symbolic link on the server. Name the directory the link points to, or ask the administrator to export it as a module ([section 4](#4-concepts)) |
-| Permissions, owner or times of a module's top directory are not copied | Intended: a module's root directory belongs to the administrator and is never altered by a client. Synchronise the directory as an entry instead (`srsync -a photos nas:backup/`) |
+| Permissions, owner or times of a module's top directory are not copied | Intended: a module's root directory belongs to the administrator and is never altered by a client. Synchronize the directory as an entry instead (`srsync -a photos nas:backup/`) |
 | `HOST KEY MISMATCH` (exit 5) | The server presents a different key than the one you trusted. Verify with the administrator, then `srsync key forget HOST` and `srsync key trust HOST FPR` |
 | `unknown host key` in a script (exit 5) | Nobody can answer the trust question. Pin the server with `srsync key trust` or `--host-fingerprint` |
 | Connection times out (exit 35) | UDP 8730 is blocked somewhere, the server is not running, or the address is wrong. Test with `srsync key scan HOST`; check the firewall ([8.4](#84-firewall)) and `systemctl status srsync` |
@@ -1154,7 +1235,7 @@ Where rsync has a code with the same meaning, the number is the same.
 | The same files are sent on every run | The destination cannot store the modification time exactly (FAT, some network shares): use `--modify-window`, or `--size-only`; or times are not being preserved (`--no-times`) |
 | `name collision` errors when copying to a Mac | The source has names that differ only in case (`Makefile`, `makefile`) or Unicode form; a default macOS volume cannot hold both. Rename one, or use a case-sensitive APFS volume |
 | `name not representable` on macOS | The source file name is not valid UTF-8; macOS file systems reject it |
-| Exit code 23 | Some entries failed; the errors are listed at the end and with `-v`. The rest was synchronised; fix the cause and run again |
+| Exit code 23 | Some entries failed; the errors are listed at the end and with `-v`. The rest was synchronized; fix the cause and run again |
 | `UDP receive buffer is small` | Performance hint: see [8.5](#85-kernel-tuning) |
 | It is slower than expected | Run with `--stats` and read the **Bottleneck** line: it says whether the network, a disk or a CPU is the limit and which option to try (`-z`, `--jobs`, `--io-threads`, `--congestion bbr`, `--whole-file`) |
 | A run failed and you want to know why | Re-run with `-vv`, or send the flight-recorder file whose path was printed, together with the matching `session=` lines from the server log |
@@ -1205,7 +1286,7 @@ remote listing tool (`srsync ls`) and the shell-completion generator (`srsync co
 |---|---|
 | `crates/srsync-proto` | Wire protocol types, length-prefixed `postcard` framing, limits and path/module validation |
 | `crates/srsync-delta` | Windowed FastCDC chunking, BLAKE3 signatures and zero-copy delta generation/reconstruction |
-| `crates/srsync-fs` | fd-relative `SafeRoot` confinement, Linux/macOS filesystem layer, name normalisation and UID/GID cache |
+| `crates/srsync-fs` | fd-relative `SafeRoot` confinement, Linux/macOS filesystem layer, name normalization and UID/GID cache |
 | `crates/srsync-net` | ML-DSA-65 / Ed25519 identities, `known_hosts` / `authorized_keys`, `X25519MLKEM768` mutual-TLS QUIC transport |
 | `crates/srsync-engine` | Concurrent sender/receiver pipelines, filters, zstd compression, batching, delta resume and stats |
 | `crates/srsync-cli` | The `srsync` executable: CLI, daemon, key management, live progress, verbose and `--stats` reporting |
@@ -1223,7 +1304,7 @@ cargo build
 # Executable: target/debug/srsync
 ```
 
-**Optimised release build** — uses `Cargo.lock` verbatim (`--locked`) and the workspace release
+**Optimized release build** — uses `Cargo.lock` verbatim (`--locked`) and the workspace release
 profile (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`,
 `debug = "line-tables-only"`):
 
@@ -1278,6 +1359,24 @@ cargo tree --workspace -i ring
 # Expected: "error: package ID specification `ring` did not match any packages"
 ```
 
+(`cargo tree --target all -i ring` does list `ring`: `quinn-proto` depends on it only for
+`wasm32-unknown-unknown`, a target srsync does not build for.)
+
+**Dependency policy and security advisories** (requires `cargo-deny` and `cargo-audit`; see
+`scripts/install_cargo_tools.sh`):
+
+```sh
+# Licenses, banned crates (`ring`), wildcard versions and crate sources, evaluated only for the
+# four supported Linux and macOS targets
+cargo deny --config scripts/deny.toml check
+
+# Cargo.lock against the RustSec advisory database
+cargo audit
+```
+
+Both must finish without errors before a release. If `cargo deny` rejects a license, review the
+new crate's license before adding it to the `allow` list in `scripts/deny.toml`.
+
 ### 14.3 Testing and code coverage
 
 **Run the entire test suite** (unit tests, property tests, filesystem confinement checks, and
@@ -1323,6 +1422,9 @@ cargo llvm-cov --workspace --summary-only
 
 # Detailed HTML report in target/llvm-cov/html/index.html
 cargo llvm-cov --workspace --html
+
+# Release gate: fail if workspace line coverage drops below 80%
+cargo llvm-cov --workspace --all-targets --fail-under-lines 80 --summary-only
 ```
 
 **Validate the service definitions** on their respective platforms:
@@ -1349,84 +1451,37 @@ plutil -lint contrib/launchd/com.vigilans.srsync.plist
 Because `aws-lc-sys` and `zstd-sys` compile native C/assembly code, building each OS family on a
 native host (or CI runner) avoids cross-toolchain issues.
 
-**Step 1 — Bump the version**
+`scripts/release_srsync.sh` is the release gate and packager. It never deletes existing files,
+commits, or pushes. It refuses to overwrite an existing `dist/srsync-<version>-<target>` staging
+directory or archive; move an old artifact yourself or choose another version/target.
 
-Update `version` under `[workspace.package]` in `Cargo.toml` (all six crates inherit it via
-`version.workspace = true`), then refresh `Cargo.lock`:
+Before running it, update `[workspace.package].version` in `Cargo.toml`, refresh `Cargo.lock`, and
+install the required release tools (`cargo-deny`, `cargo-audit`, `cargo-auditable`, and
+`cargo-llvm-cov`). It runs formatting, dependency-policy and advisory checks, clippy, release
+tests, and the 80% line-coverage gate before building an auditable binary.
 
-```sh
-cargo check --workspace
-```
-
-**Step 2 — Run the pre-release verification gate**
-
-```sh
-cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --release --locked
-```
-
-**Step 3 — Build and package the release archive**
-
-Run the following on each target platform (or CI matrix job). Installing `cargo-auditable`
-(`cargo install cargo-auditable --locked`) is recommended so the released binary embeds a
-machine-readable dependency list (SBOM):
+Choose exactly one release signing method:
 
 ```sh
-VERSION="0.1.0"
-TARGET="$(rustc -vV | awk '/^host:/ { print $2 }')"
-STAGE="srsync-${VERSION}-${TARGET}"
+# minisign (the signer may prompt locally for a protected-key passphrase)
+export MINISIGN_SECRET_KEY="$HOME/.minisign/srsync.key"
 
-# Build the release binary (use `cargo auditable build` if cargo-auditable is installed)
-cargo build --release --locked --target "${TARGET}"
-# cargo auditable build --release --locked --target "${TARGET}"
+# Or GPG instead:
+# export GPG_SIGNING_KEY="<signing key ID>"
 
-# Optional: strip debug line tables to reduce binary size
-# strip "target/${TARGET}/release/srsync"
+# Optional overrides for a cross-build or a version not yet committed in Cargo.toml:
+# export SRSYNC_TARGET="aarch64-unknown-linux-gnu"
+# export SRSYNC_VERSION="1.2.3"
 
-# Verify the binary runs and reports the expected version
-"target/${TARGET}/release/srsync" --version
-
-# Stage the executable, docs and service definitions
-rm -rf "dist/${STAGE}"
-mkdir -p "dist/${STAGE}/contrib"
-install -m 0755 "target/${TARGET}/release/srsync" "dist/${STAGE}/srsync"
-cp LICENSE README.md "dist/${STAGE}/"
-cp -R contrib/systemd contrib/launchd "dist/${STAGE}/contrib/"
-
-# Create the tarball and SHA-256 checksum
-tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
-(cd dist && sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256")
-# On macOS (where sha256sum may not be installed):
-# (cd dist && shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256")
+scripts/release_srsync.sh
 ```
 
-**Step 4 — macOS code signing and notarisation (for distributed binaries)**
-
-Locally built binaries run without extra steps, but macOS Gatekeeper blocks unsigned binaries
-downloaded from the internet. When publishing macOS archives for external users:
-
-```sh
-codesign --force --options runtime --timestamp \
-  --sign "Developer ID Application: <Your Name (TEAMID)>" \
-  "dist/${STAGE}/srsync"
-```
-
-Re-create the archive (or wrap it in a `.zip`), submit it with
-`xcrun notarytool submit … --wait`, and regenerate its SHA-256 checksum afterwards.
-
-**Step 5 — Tag and publish**
-
-Commit the version bump (`Cargo.toml` and `Cargo.lock`), create an annotated tag matching the
-release version, and push it:
-
-```sh
-git tag -a "v${VERSION}" -m "srsync ${VERSION}"
-git push origin "v${VERSION}"
-```
-
-Combine the per-target `.sha256` files into a single `SHA256SUMS` file and upload all
-`srsync-<version>-<target>.tar.gz` archives alongside `SHA256SUMS` to the release page.
+The script packages the executable, README, license and service definitions; writes SHA-256
+checksums; and signs both the archive and checksum. On macOS, set `APPLE_CODESIGN_IDENTITY` to
+sign the executable and optionally `APPLE_NOTARY_PROFILE` to submit a zip for notarization.
+Notarization requires the corresponding Apple tools and credentials configured in the keychain.
+To create a signed local tag after packaging, set `CREATE_SIGNED_TAG=1`; this only creates the
+tag and never pushes it. Review and publish artifacts and tags through your normal release process.
 
 Users installing a release archive can verify the checksum before unpacking:
 
@@ -1443,10 +1498,10 @@ sudo install -m 0755 "srsync-${VERSION}-${TARGET}/srsync" /usr/local/bin/srsync
 
 ---
 
-## 15. Documentation and licence
+## 15. Documentation and license
 
 * [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — the complete design: protocol, algorithms,
   security model, concurrency, statistics, test plan and implementation roadmap.
 * [`docs/INITIAL_ANALYSIS.md`](docs/INITIAL_ANALYSIS.md) — the analysis that motivated the project.
 
-Licensed under the MIT licence; see [`LICENSE`](LICENSE).
+Licensed under the MIT license; see [`LICENSE`](LICENSE).

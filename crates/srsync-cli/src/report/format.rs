@@ -43,7 +43,12 @@ pub fn fmt_duration_secs(secs: f64) -> String {
         format!("{}m {:02}s", total / 60, total % 60)
     } else {
         let total = secs as u64;
-        format!("{}h {:02}m {:02}s", total / 3600, (total % 3600) / 60, total % 60)
+        format!(
+            "{}h {:02}m {:02}s",
+            total / 3600,
+            (total % 3600) / 60,
+            total % 60
+        )
     }
 }
 

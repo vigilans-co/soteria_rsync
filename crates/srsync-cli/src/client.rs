@@ -7,8 +7,8 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use srsync_engine::{
-    CancellationToken, DestSpec, EngineTuning, EventSink, SessionCtx, SourceSpec, StatsCollector,
-    run_local_sync, run_receiver, run_sender,
+    CancellationToken, DestSpec, EngineTuning, EventSink, ReceivePolicy, SessionCtx, SourceSpec,
+    StatsCollector, SymlinkPolicy, run_local_sync_with_policy, run_receiver, run_sender,
 };
 use srsync_fs::{SafeRoot, escape_display, platform};
 use srsync_net::{
@@ -50,6 +50,7 @@ struct ResolvedNetParams {
     io_timeout: Duration,
     retries: u32,
     host_fingerprint: Option<String>,
+    require_pq_host: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -67,6 +68,7 @@ fn resolve_net_params(
     cli_connect_timeout: Option<&String>,
     cli_io_timeout: Option<&String>,
     cli_retries: Option<u32>,
+    cli_require_pq_host: bool,
 ) -> Result<ResolvedNetParams, CliError> {
     let h = cfg.host_overrides(host);
     let env_id = std::env::var_os("SRSYNC_IDENTITY").map(PathBuf::from);
@@ -147,6 +149,7 @@ fn resolve_net_params(
         io_timeout,
         retries,
         host_fingerprint: cli_host_fp.cloned(),
+        require_pq_host: cli_require_pq_host || cfg.defaults.require_pq_host.unwrap_or(false),
     })
 }
 
@@ -270,12 +273,8 @@ fn build_session_options(
 }
 
 fn resolve_local_source_spec(path: &Path, trailing_slash: bool) -> Result<SourceSpec, CliError> {
-    let meta = std::fs::symlink_metadata(path).map_err(|e| {
-        CliError::new(
-            crate::exit::EXIT_PATH,
-            format!("{}: {e}", path.display()),
-        )
-    })?;
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| CliError::new(crate::exit::EXIT_PATH, format!("{}: {e}", path.display())))?;
     if meta.is_dir() && trailing_slash {
         let root = SafeRoot::open(path).map_err(|e| {
             CliError::new(crate::exit::EXIT_PATH, format!("{}: {e}", path.display()))
@@ -379,7 +378,11 @@ fn resolve_local_dest_spec(
         .file_name()
         .map(|n| n.as_encoded_bytes().to_vec())
         .unwrap_or_default();
-    let root_path = if parent.exists() { parent } else { Path::new("/") };
+    let root_path = if parent.exists() {
+        parent
+    } else {
+        Path::new("/")
+    };
     let root = SafeRoot::open(root_path).map_err(|e| {
         CliError::new(
             crate::exit::EXIT_PATH,
@@ -425,15 +428,19 @@ async fn connect_authenticated(
     let hp = format_host_port(host, params.port);
     let known = KnownHosts::load_file(&params.known_hosts_path)
         .map_err(|e| map_net_error(e, Some(pub_line)))?;
+    if let Some(warning) = KnownHosts::permission_warning(&params.known_hosts_path) {
+        tracing::warn!(target: "srsync::security", "{warning}");
+    }
 
     let trust = if let Some(ref fp_str) = params.host_fingerprint {
         let fp = Fingerprint::parse(fp_str).map_err(|e| CliError::usage(e.to_string()))?;
-        Arc::new(HostTrust::pinned_fingerprint(fp))
+        HostTrust::pinned_fingerprint(fp)
     } else if let Some(entries) = known.lookup(&hp) {
-        Arc::new(HostTrust::pinned_entries(entries.to_vec()))
+        HostTrust::pinned_entries(entries.to_vec())
     } else {
-        Arc::new(HostTrust::tofu())
+        HostTrust::tofu()
     };
+    let trust = Arc::new(trust.with_require_pq(params.require_pq_host));
 
     let tuning = TransportTuning {
         congestion: params.congestion,
@@ -441,7 +448,7 @@ async fn connect_authenticated(
         ..TransportTuning::default()
     };
 
-    let mut peer = resolve_and_connect(
+    let peer_result = resolve_and_connect(
         host,
         params.port,
         params.family,
@@ -450,8 +457,21 @@ async fn connect_authenticated(
         &tuning,
         params.connect_timeout,
     )
-    .await
-    .map_err(|e| map_net_error(e, Some(pub_line)))?;
+    .await;
+    let mut peer = match peer_result {
+        Ok(peer) => peer,
+        Err(_)
+            if params.require_pq_host
+                && trust
+                    .recorded()
+                    .is_some_and(|(_, algorithm)| algorithm.cli_name() != "ml-dsa-65") =>
+        {
+            return Err(CliError::auth(
+                "server does not use an ML-DSA-65 identity required by --require-pq-host",
+            ));
+        }
+        Err(error) => return Err(map_net_error(error, Some(pub_line))),
+    };
 
     // If host was not pinned, enforce TOFU consent BEFORE any application bytes (§5.6).
     if !trust.is_pinned() {
@@ -461,7 +481,15 @@ async fn connect_authenticated(
                 p.lock().await.set_paused(true);
             }
             eprintln!("The authenticity of host '{hp}' can't be established.");
-            eprintln!("Server {} key fingerprint is {fp}", alg.cli_name());
+            eprintln!(
+                "Server {} key fingerprint is {}",
+                alg.cli_name(),
+                fp.grouped()
+            );
+            eprintln!(
+                "For out-of-band verification, run: srsync key scan {host} --port {}",
+                params.port
+            );
             eprint!("Are you sure you want to continue connecting (yes/no)? ");
             let _ = io::stderr().flush();
             let answer = match read_stdin_line_cancellable(cancel).await {
@@ -484,7 +512,10 @@ async fn connect_authenticated(
                 // If the daemon's HELLO_DEADLINE elapsed while waiting for user input,
                 // transparently reconnect using the newly pinned host key.
                 if peer.connection.close_reason().is_some() {
-                    let pinned = Arc::new(HostTrust::pinned_entries(vec![(alg, fp)]));
+                    let pinned = Arc::new(
+                        HostTrust::pinned_entries(vec![(alg, fp)])
+                            .with_require_pq(params.require_pq_host),
+                    );
                     peer = resolve_and_connect(
                         host,
                         params.port,
@@ -499,7 +530,7 @@ async fn connect_authenticated(
                 }
             } else {
                 peer.connection.close(5u32.into(), b"tofu declined");
-                return Err(CliError::auth("host key verification cancelled by user"));
+                return Err(CliError::auth("host key verification canceled by user"));
             }
         } else {
             peer.connection.close(5u32.into(), b"unknown host");
@@ -542,9 +573,7 @@ pub async fn run_sync(
     };
 
     let is_tty = io::stderr().is_terminal();
-    let dumb_term = std::env::var("TERM")
-        .map(|t| t == "dumb")
-        .unwrap_or(false);
+    let dumb_term = std::env::var("TERM").map(|t| t == "dumb").unwrap_or(false);
     let raw_prog = if args.no_progress {
         ProgressMode::Off
     } else if let Some(ref p) = args.progress {
@@ -602,6 +631,20 @@ pub async fn run_sync(
         Ok(o) => Arc::new(o),
         Err(e) => return Err((e, recorder)),
     };
+    let receive_policy = Arc::new(ReceivePolicy {
+        allow_suid: args.preserve_suid,
+        xattr_namespaces: Some(if args.xattr_namespaces.is_empty() {
+            vec!["user".into()]
+        } else {
+            args.xattr_namespaces.clone()
+        }),
+        symlinks: if args.safe_links {
+            SymlinkPolicy::Safe
+        } else {
+            SymlinkPolicy::Keep
+        },
+        ..ReceivePolicy::default()
+    });
 
     let t0 = Instant::now();
     let (event_sink, mut event_rx) = EventSink::new(event_level);
@@ -648,7 +691,15 @@ pub async fn run_sync(
 
     let run_res = match plan {
         SyncPlan::Local { sources, dest } => {
-            run_local_plan(sources, dest, options.clone(), event_sink, cancel).await
+            run_local_plan(
+                sources,
+                dest,
+                options.clone(),
+                receive_policy,
+                event_sink,
+                cancel,
+            )
+            .await
         }
         SyncPlan::Push {
             sources,
@@ -664,6 +715,7 @@ pub async fn run_sync(
                 &host,
                 port,
                 &options,
+                receive_policy.clone(),
                 event_sink,
                 cancel,
                 &progress,
@@ -689,6 +741,7 @@ pub async fn run_sync(
                 &host,
                 port,
                 &options,
+                receive_policy,
                 event_sink,
                 cancel,
                 &progress,
@@ -771,6 +824,7 @@ async fn run_local_plan(
     sources: Vec<(PathBuf, bool)>,
     dest: (PathBuf, bool),
     options: Arc<SessionOptions>,
+    receive_policy: Arc<ReceivePolicy>,
     event_sink: EventSink,
     cancel: CancellationToken,
 ) -> Result<SyncRunOutput, CliError> {
@@ -779,7 +833,7 @@ async fn run_local_plan(
         src_specs.push(resolve_local_source_spec(&p, ts)?);
     }
     let dst_spec = resolve_local_dest_spec(&dest.0, dest.1, options.mkpath, options.dry_run)?;
-    let (s, r) = run_local_sync(
+    let (s, r) = run_local_sync_with_policy(
         src_specs,
         dst_spec,
         options,
@@ -787,6 +841,7 @@ async fn run_local_plan(
         event_sink,
         cancel,
         EngineTuning::default(),
+        receive_policy,
     )
     .await
     .map_err(|e| map_engine_error(e, None))?;
@@ -815,6 +870,7 @@ async fn run_remote_with_retries(
     host: &str,
     operand_port: Option<u16>,
     options: &Arc<SessionOptions>,
+    receive_policy: Arc<ReceivePolicy>,
     event_sink: EventSink,
     cancel: CancellationToken,
     progress: &Arc<Mutex<ProgressReporter>>,
@@ -834,12 +890,13 @@ async fn run_remote_with_retries(
         args.connect_timeout.as_ref(),
         args.io_timeout.as_ref(),
         args.retries,
+        args.require_pq_host,
     )?;
 
-    let identity = Identity::load_file(&params.identity_path)
-        .map_err(|e| map_net_error(e, None))?;
-    let key_name = read_name_from_pub(&params.identity_path)
-        .unwrap_or_else(srsync_net::default_key_name);
+    let identity =
+        Identity::load_file(&params.identity_path).map_err(|e| map_net_error(e, None))?;
+    let key_name =
+        read_name_from_pub(&params.identity_path).unwrap_or_else(srsync_net::default_key_name);
     let pub_line = identity.public_line(&key_name);
 
     let max_attempts = params.retries.saturating_add(1);
@@ -857,6 +914,7 @@ async fn run_remote_with_retries(
             &event_sink,
             &cancel,
             progress,
+            &receive_policy,
             &op,
         )
         .await;
@@ -895,6 +953,7 @@ async fn run_remote_once(
     event_sink: &EventSink,
     cancel: &CancellationToken,
     progress: &Arc<Mutex<ProgressReporter>>,
+    receive_policy: &Arc<ReceivePolicy>,
     op: &RemoteOp,
 ) -> Result<SyncRunOutput, CliError> {
     let (peer, link) = tokio::select! {
@@ -1011,6 +1070,7 @@ async fn run_remote_once(
             let ctx = SessionCtx {
                 link: link.clone(),
                 options: eff_opts,
+                receive_policy: Arc::new(ReceivePolicy::default()),
                 caps: ack.caps,
                 fs: platform(),
                 events: event_sink.clone(),
@@ -1086,8 +1146,11 @@ async fn run_remote_once(
             }
             .map_err(|e| CliError::new(crate::exit::EXIT_PROTOCOL, e.to_string()))?
             .map_err(|e| map_engine_error(e, Some(pub_line)))?;
-            let _ = write_frame_async(&mut ctrl_w, &Control::FinishedAck(Box::new(send_stats.clone())))
-                .await;
+            let _ = write_frame_async(
+                &mut ctrl_w,
+                &Control::FinishedAck(Box::new(send_stats.clone())),
+            )
+            .await;
             let _ = ctrl_w.shutdown().await;
             let _ = tokio::time::timeout(Duration::from_secs(2), ev_task).await;
             let net = link.net_stats();
@@ -1097,7 +1160,8 @@ async fn run_remote_once(
             Ok((send_stats, recv_stats, net, max_del, vanished))
         }
         RemoteOp::Pull { dest, .. } => {
-            let dst_spec = resolve_local_dest_spec(&dest.0, dest.1, eff_opts.mkpath, eff_opts.dry_run)?;
+            let dst_spec =
+                resolve_local_dest_spec(&dest.0, dest.1, eff_opts.mkpath, eff_opts.dry_run)?;
             // Demultiplex daemon->client uni streams (LIST vs EVENTS) so UDP reordering can never confuse them!
             let (list_tx, list_rx) = mpsc::channel::<BoxRead>(2);
             let demux_link = Arc::new(UniDemuxLink {
@@ -1148,6 +1212,7 @@ async fn run_remote_once(
             let ctx = SessionCtx {
                 link: demux_link,
                 options: eff_opts,
+                receive_policy: receive_policy.clone(),
                 caps: ack.caps,
                 fs: platform(),
                 events: event_sink.clone(),
@@ -1165,7 +1230,7 @@ async fn run_remote_once(
                 Ok(s) => s,
                 Err(e) => {
                     demux_task.abort();
-                    if matches!(e, srsync_engine::EngineError::Cancelled) {
+                    if matches!(e, srsync_engine::EngineError::Canceled) {
                         link.close(crate::exit::EXIT_INTERRUPTED as u32, "interrupted");
                     }
                     return Err(map_engine_error(e, Some(pub_line)));
@@ -1174,9 +1239,12 @@ async fn run_remote_once(
             let max_del = stats_c.max_delete_exceeded.load(Ordering::Relaxed);
             let vanished = stats_c.vanished.load(Ordering::Relaxed);
 
-            write_frame_async(&mut ctrl_w, &Control::Finished(Box::new(recv_stats.clone())))
-                .await
-                .map_err(|e| map_control_io_err(e, pub_line))?;
+            write_frame_async(
+                &mut ctrl_w,
+                &Control::Finished(Box::new(recv_stats.clone())),
+            )
+            .await
+            .map_err(|e| map_control_io_err(e, pub_line))?;
             let _ = ctrl_w.shutdown().await;
 
             let send_stats = match tokio::select! {
@@ -1211,7 +1279,8 @@ async fn drain_remote_events(r: &mut BoxRead, sink: &EventSink, remote_is_receiv
         match frame {
             EventFrame::Event(ev) => sink.emit(ev),
             EventFrame::Progress(snap) => {
-                sink.counters.merge_remote_progress(snap, remote_is_receiver);
+                sink.counters
+                    .merge_remote_progress(snap, remote_is_receiver);
             }
             EventFrame::Log { .. } => {}
             EventFrame::End => break,
@@ -1249,9 +1318,9 @@ impl Link for UniDemuxLink {
     fn accept_uni(&self) -> BoxFuture<'_, io::Result<BoxRead>> {
         Box::pin(async move {
             let mut rx = self.list_rx.lock().await;
-            rx.recv()
-                .await
-                .ok_or_else(|| io::Error::new(io::ErrorKind::ConnectionAborted, "list stream closed"))
+            rx.recv().await.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::ConnectionAborted, "list stream closed")
+            })
         })
     }
     fn net_stats(&self) -> Option<NetStats> {
@@ -1312,17 +1381,24 @@ pub async fn run_ls(args: LsArgs) -> Result<(), CliError> {
         args.connect_timeout.as_ref(),
         None,
         Some(0),
+        false,
     )?;
-    let identity = Identity::load_file(&params.identity_path)
-        .map_err(|e| map_net_error(e, None))?;
-    let key_name = read_name_from_pub(&params.identity_path)
-        .unwrap_or_else(srsync_net::default_key_name);
+    let identity =
+        Identity::load_file(&params.identity_path).map_err(|e| map_net_error(e, None))?;
+    let key_name =
+        read_name_from_pub(&params.identity_path).unwrap_or_else(srsync_net::default_key_name);
     let pub_line = identity.public_line(&key_name);
 
     let ls_cancel = CancellationToken::new();
-    let (_peer, link) =
-        connect_authenticated(&target.host, &params, &identity, &pub_line, &ls_cancel, None)
-            .await?;
+    let (_peer, link) = connect_authenticated(
+        &target.host,
+        &params,
+        &identity,
+        &pub_line,
+        &ls_cancel,
+        None,
+    )
+    .await?;
     let (mut ctrl_w, mut ctrl_r) = link
         .open_bi()
         .await
@@ -1356,7 +1432,10 @@ pub async fn run_ls(args: LsArgs) -> Result<(), CliError> {
                     Ok(())
                 }
                 Some(Control::Abort(ab)) => Err(CliError::new(map_abort_code(ab.code), ab.message)),
-                _ => Err(CliError::new(EXIT_AUTH, "unexpected response to ListModules")),
+                _ => Err(CliError::new(
+                    EXIT_AUTH,
+                    "unexpected response to ListModules",
+                )),
             }
         }
         Some(module) => {
@@ -1467,5 +1546,271 @@ fn zstd_decoder_slice(data: &[u8]) -> io::Result<io::Cursor<Vec<u8>>> {
 }
 
 fn zstd_stream_decode<R: io::Read>(r: R) -> io::Result<impl io::Read> {
-    zstd::stream::read::Decoder::new(r)
+    let mut decoder = zstd::stream::read::Decoder::new(r)?;
+    decoder.window_log_max(24)?;
+    Ok(decoder)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::{
+        build_session_options, resolve_local_dest_spec, resolve_local_source_spec,
+        resolve_net_params,
+    };
+    use crate::cli::Cli;
+    use crate::config::{ClientConfigFile, ClientDefaults, HostOverrides};
+    use clap::Parser;
+    use srsync_net::{AddressFamily, Congestion};
+    use srsync_proto::CompareMode;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    fn sync_args(args: &[&str]) -> crate::cli::SyncArgs {
+        Cli::try_parse_from(args).unwrap().sync
+    }
+
+    #[test]
+    fn resolve_net_params_applies_cli_and_host_values_and_address_family() {
+        let host = HostOverrides {
+            identity: Some(PathBuf::from("host.key")),
+            port: Some(8100),
+            congestion: Some("bbr".into()),
+            connect_timeout: Some("4s".into()),
+            io_timeout: Some("8s".into()),
+            retries: Some(5),
+            ..HostOverrides::default()
+        };
+        let mut hosts = HashMap::new();
+        hosts.insert("example.test".into(), host);
+        let cfg = ClientConfigFile {
+            defaults: ClientDefaults {
+                port: Some(8000),
+                congestion: Some("cubic".into()),
+                connect_timeout: Some("1s".into()),
+                io_timeout: Some("2s".into()),
+                retries: Some(2),
+                require_pq_host: Some(true),
+                ..ClientDefaults::default()
+            },
+            host: hosts,
+        };
+        let identity = PathBuf::from("cli.key");
+        let known_hosts = PathBuf::from("cli-known-hosts");
+        let fingerprint = "SHA256:grouped-fingerprint".to_string();
+        let congestion = "cubic".to_string();
+        let connect_timeout = "7s".to_string();
+        let io_timeout = "9s".to_string();
+        let params = resolve_net_params(
+            &cfg,
+            "example.test",
+            Some(8200),
+            Some(8300),
+            Some(&identity),
+            Some(&known_hosts),
+            Some(&fingerprint),
+            true,
+            false,
+            Some(&congestion),
+            Some(&connect_timeout),
+            Some(&io_timeout),
+            Some(6),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(params.identity_path, identity);
+        assert_eq!(params.known_hosts_path, known_hosts);
+        assert_eq!(params.port, 8300);
+        assert!(matches!(params.family, AddressFamily::V4Only));
+        assert!(matches!(params.congestion, Congestion::Cubic));
+        assert_eq!(params.connect_timeout, Duration::from_secs(7));
+        assert_eq!(params.io_timeout, Duration::from_secs(9));
+        assert_eq!(params.retries, 6);
+        assert_eq!(
+            params.host_fingerprint.as_deref(),
+            Some(fingerprint.as_str())
+        );
+        assert!(params.require_pq_host);
+
+        let ipv6_params = resolve_net_params(
+            &cfg,
+            "example.test",
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            true,
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(matches!(ipv6_params.family, AddressFamily::V6Only));
+        assert!(matches!(ipv6_params.congestion, Congestion::Bbr));
+        assert_eq!(ipv6_params.connect_timeout, Duration::from_secs(4));
+        assert_eq!(ipv6_params.io_timeout, Duration::from_secs(8));
+        assert_eq!(ipv6_params.retries, 5);
+        assert!(ipv6_params.require_pq_host);
+    }
+
+    #[test]
+    fn resolve_net_params_rejects_invalid_congestion_and_duration() {
+        let cfg = ClientConfigFile::default();
+        let bad_congestion = "reno".to_string();
+        let err = resolve_net_params(
+            &cfg,
+            "host",
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            Some(&bad_congestion),
+            None,
+            None,
+            None,
+            false,
+        )
+        .err()
+        .unwrap();
+        assert!(err.message.contains("invalid congestion algorithm"));
+
+        let bad_duration = "4fortnights".to_string();
+        let err = resolve_net_params(
+            &cfg,
+            "host",
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            false,
+            None,
+            Some(&bad_duration),
+            None,
+            None,
+            false,
+        )
+        .err()
+        .unwrap();
+        assert!(err.message.contains("unknown duration unit"));
+    }
+
+    #[test]
+    fn build_session_options_resolves_compare_compression_limits_and_filters() {
+        let args = sync_args(&[
+            "srsync",
+            "--checksum",
+            "--compress",
+            "--skip-compress",
+            ".jpg, .zip,,",
+            "--bwlimit",
+            "2M",
+            "--min-size",
+            "1K",
+            "--max-size",
+            "3M",
+        ]);
+        let cfg = ClientConfigFile::default();
+        let options = build_session_options(&args, &cfg, None, Vec::new()).unwrap();
+        assert_eq!(options.compare, CompareMode::Checksum);
+        assert_eq!(options.compress_level, Some(3));
+        assert_eq!(options.skip_compress, vec![".jpg", ".zip"]);
+        assert_eq!(options.bwlimit, Some(2 * 1024 * 1024));
+        assert_eq!(options.min_size, Some(1024));
+        assert_eq!(options.max_size, Some(3 * 1024 * 1024));
+
+        let args = sync_args(&["srsync", "--size-only"]);
+        let mut hosts = HashMap::new();
+        hosts.insert(
+            "server".into(),
+            HostOverrides {
+                compress: Some(true),
+                compress_level: Some(7),
+                jobs: Some(12),
+                bwlimit: Some("4M".into()),
+                ..HostOverrides::default()
+            },
+        );
+        let cfg = ClientConfigFile {
+            host: hosts,
+            ..ClientConfigFile::default()
+        };
+        let options = build_session_options(&args, &cfg, Some("server"), Vec::new()).unwrap();
+        assert_eq!(options.compare, CompareMode::SizeOnly);
+        assert_eq!(options.compress_level, Some(7));
+        assert_eq!(options.jobs, 12);
+        assert_eq!(options.bwlimit, Some(4 * 1024 * 1024));
+
+        let args = sync_args(&["srsync"]);
+        assert_eq!(
+            build_session_options(&args, &cfg, None, Vec::new())
+                .unwrap()
+                .compare,
+            CompareMode::QuickCheck
+        );
+    }
+
+    #[test]
+    fn build_session_options_rejects_invalid_compression_level() {
+        let args = sync_args(&["srsync", "--compress-level", "20"]);
+        let err = build_session_options(&args, &ClientConfigFile::default(), None, Vec::new())
+            .unwrap_err();
+        assert!(err.message.contains("between 1 and 19"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_local_source_spec_handles_symlinks_files_and_relative_paths() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let directory = tmp.path().join("directory");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(directory.join("item"), b"content").unwrap();
+        let link = tmp.path().join("directory-link");
+        symlink(&directory, &link).unwrap();
+
+        let spec = resolve_local_source_spec(&link, true).unwrap();
+        assert!(spec.path.is_empty());
+        assert!(spec.trailing_slash);
+
+        let file = directory.join("item");
+        assert!(resolve_local_source_spec(&file, true).is_err());
+
+        let spec = resolve_local_source_spec(Path::new("Cargo.toml"), false).unwrap();
+        assert_eq!(spec.path, b"Cargo.toml");
+        assert!(!spec.trailing_slash);
+    }
+
+    #[test]
+    fn resolve_local_dest_spec_handles_missing_parents_mkpath_and_dry_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_parent = tmp.path().join("missing").join("nested");
+        let destination = missing_parent.join("target");
+
+        let err = resolve_local_dest_spec(&destination, false, false, false)
+            .err()
+            .unwrap();
+        assert!(err.message.contains("use --mkpath"));
+        assert!(!missing_parent.exists());
+
+        let dry_run = resolve_local_dest_spec(&destination, false, false, true).unwrap();
+        assert_eq!(dry_run.path, b"target");
+        assert!(!missing_parent.exists());
+
+        let mkpath = resolve_local_dest_spec(&destination, false, true, false).unwrap();
+        assert!(missing_parent.is_dir());
+        assert_eq!(mkpath.path, b"target");
+    }
 }

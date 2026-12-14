@@ -39,6 +39,7 @@ pub fn default_client_config_path() -> PathBuf {
 }
 
 #[derive(Debug, Deserialize, Default, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct ClientConfigFile {
     #[serde(default)]
     pub defaults: ClientDefaults,
@@ -47,6 +48,7 @@ pub struct ClientConfigFile {
 }
 
 #[derive(Debug, Deserialize, Default, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct ClientDefaults {
     pub identity: Option<PathBuf>,
     pub known_hosts: Option<PathBuf>,
@@ -61,9 +63,11 @@ pub struct ClientDefaults {
     pub connect_timeout: Option<String>,
     pub io_timeout: Option<String>,
     pub retries: Option<u32>,
+    pub require_pq_host: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Default, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct HostOverrides {
     pub identity: Option<PathBuf>,
     pub port: Option<u16>,
@@ -88,12 +92,10 @@ impl ClientConfigFile {
             }
             return Ok(Self::default());
         }
-        let text = fs::read_to_string(path).map_err(|e| {
-            CliError::usage(format!("failed to read {}: {e}", path.display()))
-        })?;
-        toml::from_str(&text).map_err(|e| {
-            CliError::usage(format!("invalid client config {}: {e}", path.display()))
-        })
+        let text = fs::read_to_string(path)
+            .map_err(|e| CliError::usage(format!("failed to read {}: {e}", path.display())))?;
+        toml::from_str(&text)
+            .map_err(|e| CliError::usage(format!("invalid client config {}: {e}", path.display())))
     }
 
     pub fn host_overrides(&self, host: &str) -> Option<&HostOverrides> {
@@ -124,9 +126,7 @@ pub fn parse_size(raw: &str) -> Result<u64, CliError> {
     if s.is_empty() {
         return Err(CliError::usage("empty size value"));
     }
-    let split = s
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(s.len());
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     let num: u64 = s[..split]
         .parse()
         .map_err(|_| CliError::usage(format!("invalid size: {raw:?}")))?;
@@ -149,9 +149,7 @@ pub fn parse_duration(raw: &str) -> Result<Duration, CliError> {
     if s.is_empty() {
         return Err(CliError::usage("empty duration value"));
     }
-    let split = s
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(s.len());
+    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     let num: u64 = s[..split]
         .parse()
         .map_err(|_| CliError::usage(format!("invalid duration: {raw:?}")))?;

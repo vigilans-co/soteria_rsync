@@ -156,7 +156,8 @@ pub async fn resolve_and_connect(
         }
     }
 
-    Err(last_err.unwrap_or_else(|| NetError::Connect(format!("failed to connect to {host}:{port}"))))
+    Err(last_err
+        .unwrap_or_else(|| NetError::Connect(format!("failed to connect to {host}:{port}"))))
 }
 
 /// Connect with a throw-away identity and TOFU policy to discover a daemon's public key (§5.6).

@@ -15,8 +15,8 @@ use srsync_engine::metered::{MeteredReceiver, MeteredSender, StageMeter};
 use srsync_engine::*;
 use srsync_fs::{SafeRoot, platform};
 use srsync_proto::{
-    CompareMode, EventLevel, FilterAction, FilterRule, Link, NetStats, SessionOptions, SideStats,
-    StageStats,
+    CompareMode, Event, EventLevel, FilterAction, FilterRule, Link, NetStats, SessionOptions,
+    SideStats, StageStats,
 };
 
 fn pseudo_bytes(len: usize, seed: u64) -> Vec<u8> {
@@ -56,6 +56,27 @@ async fn sync_dirs(
     opts: SessionOptions,
     protect_root: bool,
 ) -> Result<(SideStats, SideStats), EngineError> {
+    sync_dirs_with_policy(
+        src,
+        src_trailing,
+        dst,
+        dst_trailing,
+        opts,
+        protect_root,
+        Arc::new(ReceivePolicy::default()),
+    )
+    .await
+}
+
+async fn sync_dirs_with_policy(
+    src: &Path,
+    src_trailing: bool,
+    dst: &Path,
+    dst_trailing: bool,
+    opts: SessionOptions,
+    protect_root: bool,
+    receive_policy: Arc<ReceivePolicy>,
+) -> Result<(SideStats, SideStats), EngineError> {
     let (src_root, src_rel) = if src_trailing {
         (Arc::new(SafeRoot::open(src).unwrap()), Vec::new())
     } else {
@@ -81,7 +102,7 @@ async fn sync_dirs(
         }
         count
     });
-    let res = run_local_sync(
+    let res = run_local_sync_with_policy(
         vec![SourceSpec {
             root: src_root,
             path: src_rel,
@@ -98,10 +119,548 @@ async fn sync_dirs(
         sink,
         CancellationToken::new(),
         EngineTuning::default(),
+        receive_policy,
     )
     .await;
     let _ = drain.await;
     res
+}
+
+async fn sync_to_dest_spec(
+    src: &Path,
+    dest: DestSpec,
+    options: SessionOptions,
+    receive_policy: ReceivePolicy,
+    cancel: CancellationToken,
+) -> Result<(SideStats, SideStats), EngineError> {
+    let (sink, mut rx) = EventSink::new(EventLevel::Debug);
+    let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let result = run_local_sync_with_policy(
+        vec![SourceSpec {
+            root: Arc::new(SafeRoot::open(src).unwrap()),
+            path: Vec::new(),
+            trailing_slash: true,
+        }],
+        dest,
+        Arc::new(options),
+        platform(),
+        sink,
+        cancel,
+        EngineTuning::default(),
+        Arc::new(receive_policy),
+    )
+    .await;
+    let _ = drain.await;
+    result
+}
+
+#[test]
+fn receive_policy_masks_setid_and_filters_xattr_namespaces() {
+    let policy = ReceivePolicy::default();
+    let mut entry = srsync_proto::Entry {
+        name: b"file".to_vec(),
+        kind: srsync_proto::EntryKind::File,
+        size: 0,
+        mtime: srsync_proto::Timestamp::default(),
+        mode: 0o6755,
+        uid: 0,
+        gid: 0,
+        extra: Some(Box::new(srsync_proto::EntryExtra {
+            xattrs: vec![
+                (b"user.note".to_vec(), b"ok".to_vec()),
+                (b"security.capability".to_vec(), b"blocked".to_vec()),
+            ],
+            ..Default::default()
+        })),
+    };
+    assert!(policy.sanitize_entry(&mut entry));
+    assert_eq!(entry.mode, 0o755);
+    assert_eq!(entry.extra.as_ref().map(|x| x.xattrs.len()), Some(1));
+    assert!(policy.xattr_allowed(b"user.note"));
+    assert!(!policy.xattr_allowed(b"userland.note"));
+
+    let allow_suid = ReceivePolicy {
+        allow_suid: true,
+        xattr_namespaces: None,
+        ..ReceivePolicy::default()
+    };
+    let mut privileged = srsync_proto::Entry {
+        mode: 0o4755,
+        ..entry.clone()
+    };
+    assert!(!allow_suid.sanitize_entry(&mut privileged));
+    assert_eq!(privileged.mode, 0o4755);
+    assert!(allow_suid.xattr_allowed(b"security.capability"));
+}
+
+#[test]
+fn safe_symlink_policy_resolves_relative_to_link_parent() {
+    let policy = ReceivePolicy {
+        symlinks: SymlinkPolicy::Safe,
+        ..ReceivePolicy::default()
+    };
+    assert!(policy.symlink_is_safe(b"../sibling", b"dir/link"));
+    assert!(!policy.symlink_is_safe(b"../../escape", b"dir/link"));
+    assert!(!policy.symlink_is_safe(b"/etc/passwd", b"dir/link"));
+}
+
+#[tokio::test]
+async fn append_only_skips_overwrite_and_delete() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    fs::create_dir(&src).unwrap();
+    fs::create_dir(&dst).unwrap();
+    fs::write(src.join("existing"), b"new").unwrap();
+    fs::write(dst.join("existing"), b"old").unwrap();
+    fs::write(dst.join("unmatched"), b"keep").unwrap();
+    let policy = ReceivePolicy {
+        append_only: true,
+        ..ReceivePolicy::default()
+    };
+    let options = SessionOptions {
+        recursive: true,
+        delete: true,
+        ..SessionOptions::default()
+    };
+    sync_dirs_with_policy(&src, true, &dst, true, options, false, Arc::new(policy))
+        .await
+        .unwrap();
+    assert_eq!(fs::read(dst.join("existing")).unwrap(), b"old");
+    assert_eq!(fs::read(dst.join("unmatched")).unwrap(), b"keep");
+}
+
+#[tokio::test]
+async fn max_file_size_skips_oversized_source() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    fs::create_dir(&src).unwrap();
+    fs::create_dir(&dst).unwrap();
+    fs::write(src.join("large"), b"12345").unwrap();
+    let policy = ReceivePolicy {
+        max_file_size: Some(4),
+        ..ReceivePolicy::default()
+    };
+    sync_dirs_with_policy(
+        &src,
+        true,
+        &dst,
+        true,
+        SessionOptions {
+            recursive: true,
+            ..SessionOptions::default()
+        },
+        false,
+        Arc::new(policy),
+    )
+    .await
+    .unwrap();
+    assert!(!dst.join("large").exists());
+}
+
+#[tokio::test]
+async fn max_partial_age_removes_expired_orphan_partials() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    fs::create_dir(&src).unwrap();
+    fs::create_dir(&dst).unwrap();
+    let partial = dst.join(".orphan.srsync-partial");
+    fs::write(&partial, b"stale").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&partial)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))
+        .unwrap();
+    let policy = ReceivePolicy {
+        max_partial_age: Some(std::time::Duration::from_secs(60)),
+        ..ReceivePolicy::default()
+    };
+    sync_dirs_with_policy(
+        &src,
+        true,
+        &dst,
+        true,
+        SessionOptions {
+            recursive: true,
+            ..SessionOptions::default()
+        },
+        false,
+        Arc::new(policy),
+    )
+    .await
+    .unwrap();
+    assert!(!partial.exists());
+}
+
+#[tokio::test]
+async fn safe_links_skip_links_that_escape_destination() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    fs::create_dir(&src).unwrap();
+    fs::create_dir(&dst).unwrap();
+    symlink("../escape", src.join("link")).unwrap();
+    let policy = ReceivePolicy {
+        symlinks: SymlinkPolicy::Safe,
+        ..ReceivePolicy::default()
+    };
+    sync_dirs_with_policy(
+        &src,
+        true,
+        &dst,
+        true,
+        SessionOptions {
+            recursive: true,
+            ..SessionOptions::default()
+        },
+        false,
+        Arc::new(policy),
+    )
+    .await
+    .unwrap();
+    assert!(!dst.join("link").exists());
+    assert!(fs::symlink_metadata(dst.join("link")).is_err());
+}
+
+#[tokio::test]
+async fn receiver_rejects_symlinked_destination_and_missing_parents() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let outside = tmp.path().join("outside");
+    fs::create_dir(&src).unwrap();
+    fs::create_dir(&outside).unwrap();
+    symlink(&outside, tmp.path().join("link")).unwrap();
+
+    let symlink_dest = DestSpec {
+        root: Arc::new(SafeRoot::open(tmp.path()).unwrap()),
+        path: b"link/child".to_vec(),
+        trailing_slash: true,
+        protect_root: false,
+    };
+    let err = sync_to_dest_spec(
+        &src,
+        symlink_dest,
+        SessionOptions::default(),
+        ReceivePolicy::default(),
+        CancellationToken::new(),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(
+        matches!(err, EngineError::PathError(message) if message.contains("symbolic links are not followed"))
+    );
+
+    let missing_dest = DestSpec {
+        root: Arc::new(SafeRoot::open(tmp.path()).unwrap()),
+        path: b"missing/nested/destination".to_vec(),
+        trailing_slash: true,
+        protect_root: false,
+    };
+    let err = sync_to_dest_spec(
+        &src,
+        missing_dest,
+        SessionOptions::default(),
+        ReceivePolicy::default(),
+        CancellationToken::new(),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(err, EngineError::PathError(message) if message.contains("use --mkpath")));
+    assert!(!tmp.path().join("missing").exists());
+
+    fs::write(tmp.path().join("not-a-directory"), b"content").unwrap();
+    let file_parent_dest = DestSpec {
+        root: Arc::new(SafeRoot::open(tmp.path()).unwrap()),
+        path: b"not-a-directory/child".to_vec(),
+        trailing_slash: false,
+        protect_root: false,
+    };
+    let err = sync_to_dest_spec(
+        &src,
+        file_parent_dest,
+        SessionOptions::default(),
+        ReceivePolicy::default(),
+        CancellationToken::new(),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(err, EngineError::PathError(_)));
+}
+
+#[tokio::test]
+async fn receiver_mkpath_and_destination_directory_trailing_slash_cases() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    fs::create_dir(&src).unwrap();
+    fs::write(src.join("payload"), b"copied").unwrap();
+
+    let nested_dest = DestSpec {
+        root: Arc::new(SafeRoot::open(tmp.path()).unwrap()),
+        path: b"created/parents/destination".to_vec(),
+        trailing_slash: true,
+        protect_root: false,
+    };
+    sync_to_dest_spec(
+        &src,
+        nested_dest,
+        SessionOptions {
+            mkpath: true,
+            ..SessionOptions::default()
+        },
+        ReceivePolicy::default(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fs::read(tmp.path().join("created/parents/destination/payload")).unwrap(),
+        b"copied"
+    );
+
+    let existing = tmp.path().join("existing");
+    fs::create_dir(&existing).unwrap();
+    let existing_dest = DestSpec {
+        root: Arc::new(SafeRoot::open(tmp.path()).unwrap()),
+        path: b"existing".to_vec(),
+        trailing_slash: false,
+        protect_root: false,
+    };
+    sync_to_dest_spec(
+        &src,
+        existing_dest,
+        SessionOptions::default(),
+        ReceivePolicy::default(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs::read(existing.join("payload")).unwrap(), b"copied");
+
+    let new_dir_dest = DestSpec {
+        root: Arc::new(SafeRoot::open(tmp.path()).unwrap()),
+        path: b"new-directory".to_vec(),
+        trailing_slash: false,
+        protect_root: false,
+    };
+    sync_to_dest_spec(
+        &src,
+        new_dir_dest,
+        SessionOptions::default(),
+        ReceivePolicy::default(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fs::read(tmp.path().join("new-directory/payload")).unwrap(),
+        b"copied"
+    );
+}
+
+#[tokio::test]
+async fn receiver_refuses_symlinks_and_applies_forced_owner_ids() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    fs::create_dir(&src).unwrap();
+    fs::create_dir(&dst).unwrap();
+    fs::write(src.join("file"), b"data").unwrap();
+    symlink("file", src.join("link")).unwrap();
+    let source_meta = fs::metadata(src.join("file")).unwrap();
+    let policy = ReceivePolicy {
+        force_uid: Some(source_meta.uid()),
+        force_gid: Some(source_meta.gid()),
+        symlinks: SymlinkPolicy::Refuse,
+        ..ReceivePolicy::default()
+    };
+    sync_dirs_with_policy(
+        &src,
+        true,
+        &dst,
+        true,
+        SessionOptions {
+            preserve: srsync_proto::Preserve {
+                owner: true,
+                group: true,
+                links: true,
+                ..Default::default()
+            },
+            ..SessionOptions::default()
+        },
+        false,
+        Arc::new(policy),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs::read(dst.join("file")).unwrap(), b"data");
+    assert!(fs::symlink_metadata(dst.join("link")).is_err());
+    let dest_meta = fs::metadata(dst.join("file")).unwrap();
+    assert_eq!(dest_meta.uid(), source_meta.uid());
+    assert_eq!(dest_meta.gid(), source_meta.gid());
+}
+
+#[tokio::test]
+async fn receiver_keeps_safe_relative_symlinks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    fs::create_dir(&src).unwrap();
+    fs::create_dir(&dst).unwrap();
+    fs::write(src.join("target"), b"link target").unwrap();
+    symlink("target", src.join("safe-link")).unwrap();
+
+    sync_dirs_with_policy(
+        &src,
+        true,
+        &dst,
+        true,
+        SessionOptions {
+            preserve: srsync_proto::Preserve {
+                links: true,
+                ..Default::default()
+            },
+            ..SessionOptions::default()
+        },
+        false,
+        Arc::new(ReceivePolicy {
+            symlinks: SymlinkPolicy::Safe,
+            ..ReceivePolicy::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(fs::read(dst.join("target")).unwrap(), b"link target");
+    assert_eq!(
+        fs::read_link(dst.join("safe-link")).unwrap(),
+        Path::new("target")
+    );
+}
+
+#[tokio::test]
+async fn receiver_cancellation_returns_canceled_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    fs::create_dir(&src).unwrap();
+    fs::create_dir(&dst).unwrap();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+
+    let err = sync_to_dest_spec(
+        &src,
+        DestSpec {
+            root: Arc::new(SafeRoot::open(&dst).unwrap()),
+            path: Vec::new(),
+            trailing_slash: true,
+            protect_root: false,
+        },
+        SessionOptions::default(),
+        ReceivePolicy::default(),
+        cancel,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(err, EngineError::Canceled));
+}
+
+#[tokio::test]
+async fn receiver_directory_fd_cache_evicts_entries_for_wide_tree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    fs::create_dir(&src).unwrap();
+    fs::create_dir(&dst).unwrap();
+    for index in 0..300 {
+        let directory = src.join(format!("dir-{index:03}"));
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("file"), index.to_string()).unwrap();
+    }
+
+    sync_dirs(
+        &src,
+        true,
+        &dst,
+        true,
+        SessionOptions {
+            recursive: true,
+            ..SessionOptions::default()
+        },
+        false,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(fs::read(dst.join("dir-000/file")).unwrap(), b"0");
+    assert_eq!(fs::read(dst.join("dir-299/file")).unwrap(), b"299");
+}
+
+#[tokio::test]
+async fn receiver_recreates_hard_link_groups() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    fs::create_dir(&src).unwrap();
+    fs::create_dir(&dst).unwrap();
+    fs::create_dir(src.join("nested")).unwrap();
+    fs::write(src.join("nested/original"), b"shared contents").unwrap();
+    fs::hard_link(src.join("nested/original"), src.join("nested/alias")).unwrap();
+
+    let (sink, mut rx) = EventSink::new(EventLevel::Debug);
+    let drain = tokio::spawn(async move {
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            events.push(event);
+        }
+        events
+    });
+    run_local_sync_with_policy(
+        vec![SourceSpec {
+            root: Arc::new(SafeRoot::open(&src).unwrap()),
+            path: Vec::new(),
+            trailing_slash: true,
+        }],
+        DestSpec {
+            root: Arc::new(SafeRoot::open(&dst).unwrap()),
+            path: Vec::new(),
+            trailing_slash: true,
+            protect_root: false,
+        },
+        Arc::new(SessionOptions {
+            preserve: srsync_proto::Preserve {
+                hard_links: true,
+                ..Default::default()
+            },
+            ..SessionOptions::default()
+        }),
+        platform(),
+        sink,
+        CancellationToken::new(),
+        EngineTuning::default(),
+        Arc::new(ReceivePolicy::default()),
+    )
+    .await
+    .unwrap();
+    let events = drain.await.unwrap();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        Event::Item(item) if item.change.hard_link
+    )));
+
+    let original = fs::metadata(dst.join("nested/original")).unwrap();
+    let alias = fs::metadata(dst.join("nested/alias")).unwrap();
+    assert_eq!(original.ino(), alias.ino());
+    assert_eq!(
+        fs::read(dst.join("nested/alias")).unwrap(),
+        b"shared contents"
+    );
 }
 
 #[tokio::test]
@@ -190,9 +749,16 @@ async fn scenario_basic_idempotent_trailing_slash_and_rename() {
 
     // 6. Missing destination dir WITHOUT trailing slash created automatically for dir source
     let new_dst2 = tmp.path().join("brand_new_dst2");
-    sync_dirs(&src, true, &new_dst2, false, SessionOptions::default(), false)
-        .await
-        .unwrap();
+    sync_dirs(
+        &src,
+        true,
+        &new_dst2,
+        false,
+        SessionOptions::default(),
+        false,
+    )
+    .await
+    .unwrap();
     assert!(new_dst2.join("a.txt").exists());
 
     // 7. Dry run into non-existent destination creates nothing
@@ -351,7 +917,10 @@ async fn scenario_modifiers_type_replacements_batching_and_stale_cleanup() {
     srsync_fs::utimens_at_nofollow(
         dst_root.root_fd(),
         b".old.deadbeef.srsync-tmp",
-        srsync_proto::Timestamp { secs: 1000, nanos: 0 },
+        srsync_proto::Timestamp {
+            secs: 1000,
+            nanos: 0,
+        },
     )
     .unwrap();
     fs::write(dst.join(".orphan.srsync-partial"), b"partial").unwrap();
@@ -428,7 +997,10 @@ async fn scenario_modifiers_type_replacements_batching_and_stale_cleanup() {
         .await
         .unwrap();
     assert_eq!(
-        fs::read_link(dst.join("sym_over_dir")).unwrap().to_str().unwrap(),
+        fs::read_link(dst.join("sym_over_dir"))
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "target_dir"
     );
     assert!(dst.join("dir_over_file_src").is_dir());
@@ -634,7 +1206,7 @@ fn filter_rules_compress_error_and_metered_channels() {
         source: io::Error::from_raw_os_error(28),
     };
     assert!(enospc.is_enospc());
-    assert!(!EngineError::Cancelled.is_enospc());
+    assert!(!EngineError::Canceled.is_enospc());
 
     // MeteredSender & MeteredReceiver including backpressure & Closed
     let meter = StageMeter::new("test", 1);
@@ -671,7 +1243,10 @@ fn filter_rules_compress_error_and_metered_channels() {
     };
     let s_net = make_side("read+delta", 10.0, 10.0, 80.0);
     let r_net = make_side("apply", 15.0, 80.0, 5.0);
-    assert_eq!(attribute_bottleneck(&s_net, &r_net, None, 8).label, "NETWORK");
+    assert_eq!(
+        attribute_bottleneck(&s_net, &r_net, None, 8).label,
+        "NETWORK"
+    );
 
     let lossy = NetStats {
         sent_packets: 1000,
@@ -693,10 +1268,16 @@ fn filter_rules_compress_error_and_metered_channels() {
     );
 
     let r_busy = make_side("apply", 85.0, 10.0, 5.0);
-    assert_eq!(attribute_bottleneck(&s_net, &r_busy, None, 8).label, "RECEIVER");
+    assert_eq!(
+        attribute_bottleneck(&s_net, &r_busy, None, 8).label,
+        "RECEIVER"
+    );
 
     let s_busy = make_side("read+delta", 85.0, 10.0, 5.0);
-    assert_eq!(attribute_bottleneck(&s_busy, &r_net, None, 8).label, "SENDER");
+    assert_eq!(
+        attribute_bottleneck(&s_busy, &r_net, None, 8).label,
+        "SENDER"
+    );
 
     let r_cmp = SideStats {
         pipeline: vec![
@@ -785,7 +1366,12 @@ async fn bridge_zstd_channel_memlink_reset_stop_and_rate_limiter() {
 
     // Counters snapshot test
     let c = Counters::new();
-    let g = c.start_active(b"a.bin".to_vec(), 1000, srsync_proto::TransferMode::Whole, 1);
+    let g = c.start_active(
+        b"a.bin".to_vec(),
+        1000,
+        srsync_proto::TransferMode::Whole,
+        1,
+    );
     g.set_done(500);
     let snap = c.snapshot();
     assert_eq!(snap.active.len(), 1);

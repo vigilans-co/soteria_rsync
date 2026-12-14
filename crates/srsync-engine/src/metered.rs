@@ -32,7 +32,8 @@ impl StageMeter {
     }
 
     pub fn add_wait_in(&self, d: Duration) {
-        self.wait_in_ns.fetch_add(d.as_nanos() as u64, Ordering::Relaxed);
+        self.wait_in_ns
+            .fetch_add(d.as_nanos() as u64, Ordering::Relaxed);
     }
 
     pub fn add_wait_out(&self, d: Duration) {

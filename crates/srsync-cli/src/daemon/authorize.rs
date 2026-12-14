@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use srsync_engine::ReceivePolicy;
 use srsync_fs::{EntryKind, Located, SafeRoot, escape_display};
 use srsync_proto::{
     AbortCode, Direction, Hello, MAX_PULL_PATHS, ModuleInfo, RemotePath, split_relative,
@@ -30,6 +31,8 @@ pub struct Grant {
     pub root: Arc<SafeRoot>,
     pub bwlimit: Option<u64>,
     pub max_streams: u16,
+    pub receive_policy: ReceivePolicy,
+    pub max_delete: Option<u64>,
 }
 
 /// Ordered authorisation checks on `Hello` (§13.3).
@@ -60,6 +63,15 @@ pub fn check_policy(
         return Err(PolicyError::new(
             AbortCode::PermissionDenied,
             "--delete is not allowed on this module",
+        ));
+    }
+    if hello.direction == Direction::Push
+        && hello.options.delete
+        && module.receive_policy.append_only
+    {
+        return Err(PolicyError::new(
+            AbortCode::PermissionDenied,
+            "--delete is not allowed on an append-only module",
         ));
     }
 
@@ -126,6 +138,7 @@ pub fn authorize(
         .flatten()
         .min();
     let max_streams = cfg.max_streams_per_session.min(hello.options.jobs.max(1));
+    let max_delete = effective_max_delete(hello.options.max_delete, module.max_delete);
 
     Ok(Grant {
         module_name: module.name,
@@ -133,7 +146,18 @@ pub fn authorize(
         root,
         bwlimit,
         max_streams,
+        receive_policy: module.receive_policy,
+        max_delete,
     })
+}
+
+pub fn effective_max_delete(client: Option<u64>, module: Option<u64>) -> Option<u64> {
+    match (client, module) {
+        (Some(client), Some(module)) => Some(client.min(module)),
+        (Some(client), None) => Some(client),
+        (None, Some(module)) => Some(module),
+        (None, None) => None,
+    }
 }
 
 fn validate_pull_path(root: &SafeRoot, module: &str, rp: &RemotePath) -> Result<(), PolicyError> {
@@ -144,7 +168,11 @@ fn validate_pull_path(root: &SafeRoot, module: &str, rp: &RemotePath) -> Result<
         Located::Root => Ok(()),
         Located::Entry { kind: None, .. } => Err(PolicyError::new(
             AbortCode::NotFound,
-            format!("{}/{}: no such file or directory", module, escape_display(&rp.path)),
+            format!(
+                "{}/{}: no such file or directory",
+                module,
+                escape_display(&rp.path)
+            ),
         )),
         Located::Entry {
             kind: Some(EntryKind::Dir),
@@ -161,9 +189,7 @@ fn validate_pull_path(root: &SafeRoot, module: &str, rp: &RemotePath) -> Result<
                 escape_display(&rp.path)
             ),
         )),
-        Located::Entry {
-            kind: Some(_), ..
-        } if rp.trailing_slash => Err(PolicyError::new(
+        Located::Entry { kind: Some(_), .. } if rp.trailing_slash => Err(PolicyError::new(
             AbortCode::NotFound,
             format!("{}/{}: not a directory", module, escape_display(&rp.path)),
         )),

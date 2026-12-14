@@ -70,14 +70,16 @@ impl Fingerprint {
     }
 
     pub fn of_cert(cert: &CertificateDer<'_>) -> Result<Self, rustls::Error> {
-        let (_, parsed) = x509_parser::parse_x509_certificate(cert.as_ref())
-            .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
+        let (_, parsed) = x509_parser::parse_x509_certificate(cert.as_ref()).map_err(|_| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+        })?;
         Ok(Self::of_spki(parsed.public_key().raw))
     }
 
     pub fn cert_info(cert: &CertificateDer<'_>) -> Result<(Self, KeyAlgorithm), rustls::Error> {
-        let (_, parsed) = x509_parser::parse_x509_certificate(cert.as_ref())
-            .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
+        let (_, parsed) = x509_parser::parse_x509_certificate(cert.as_ref()).map_err(|_| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+        })?;
         let spki = parsed.public_key();
         let oid = spki.algorithm.algorithm.to_id_string();
         let alg = KeyAlgorithm::from_oid_str(&oid).ok_or(rustls::Error::InvalidCertificate(
@@ -89,10 +91,11 @@ impl Fingerprint {
     pub fn parse(s: &str) -> Result<Self, NetError> {
         let b64 = s
             .strip_prefix("SHA256:")
-            .ok_or_else(|| NetError::Key(format!("fingerprint must start with 'SHA256:': {s}")))?;
+            .ok_or_else(|| NetError::Key(format!("fingerprint must start with 'SHA256:': {s}")))?
+            .replace('-', "");
         let raw = base64::engine::general_purpose::STANDARD_NO_PAD
-            .decode(b64)
-            .or_else(|_| base64::engine::general_purpose::STANDARD.decode(b64))
+            .decode(&b64)
+            .or_else(|_| base64::engine::general_purpose::STANDARD.decode(&b64))
             .map_err(|e| NetError::Key(format!("invalid base64 fingerprint: {e}")))?;
         if raw.len() != 32 {
             return Err(NetError::Key(format!(
@@ -112,6 +115,23 @@ impl Fingerprint {
         } else {
             full
         }
+    }
+
+    pub fn grouped(&self) -> String {
+        let fingerprint = self.to_string();
+        let Some(value) = fingerprint.strip_prefix("SHA256:") else {
+            return fingerprint;
+        };
+        format!(
+            "SHA256:{}",
+            value
+                .as_bytes()
+                .chunks(4)
+                .map(std::str::from_utf8)
+                .collect::<Result<Vec<_>, _>>()
+                .map(|groups| groups.join("-"))
+                .unwrap_or_else(|_| value.to_string())
+        )
     }
 }
 
@@ -197,7 +217,12 @@ impl Identity {
     }
 
     pub fn public_line(&self, name: &str) -> String {
-        format!("{} {} {}", self.algorithm.pub_tag(), self.fingerprint(), name)
+        format!(
+            "{} {} {}",
+            self.algorithm.pub_tag(),
+            self.fingerprint(),
+            name
+        )
     }
 
     pub fn pkcs8_pem(&self) -> &str {
@@ -206,7 +231,8 @@ impl Identity {
 
     /// Load private key from file, refusing if accessible by group or others (§5.2, §5.9).
     pub fn load_file(path: &Path) -> Result<Self, NetError> {
-        let meta = fs::metadata(path)?;
+        let mut file = File::open(path)?;
+        let meta = file.metadata()?;
         let mode = meta.mode() & 0o777;
         if mode & 0o077 != 0 {
             return Err(NetError::InsecurePermissions {
@@ -217,13 +243,19 @@ impl Identity {
                 ),
             });
         }
-        let pem = Zeroizing::new(fs::read_to_string(path)?);
+        let mut pem = Zeroizing::new(String::new());
+        std::io::Read::read_to_string(&mut file, &mut pem)?;
         Self::from_pkcs8_pem(&pem)
     }
 
     /// Save private key with mode `0600` using `O_CREAT|O_EXCL` (unless `force` is true),
     /// plus companion `.pub` file.
-    pub fn save_keypair(&self, key_path: &Path, name: &str, force: bool) -> Result<std::path::PathBuf, NetError> {
+    pub fn save_keypair(
+        &self,
+        key_path: &Path,
+        name: &str,
+        force: bool,
+    ) -> Result<std::path::PathBuf, NetError> {
         validate_key_name(name)?;
         if let Some(parent) = key_path.parent()
             && !parent.as_os_str().is_empty()
@@ -269,9 +301,8 @@ pub fn pub_path_for(key_path: &Path) -> std::path::PathBuf {
 pub fn validate_key_name(name: &str) -> Result<(), NetError> {
     let b = name.as_bytes();
     let ok = (1..=64).contains(&b.len())
-        && b.iter().all(|c| {
-            c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'@' | b'+' | b'-')
-        });
+        && b.iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'@' | b'+' | b'-'));
     if ok {
         Ok(())
     } else {

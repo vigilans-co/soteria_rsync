@@ -8,19 +8,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use srsync_delta::{BasisIndex, ChunkParams, build_signature};
 use srsync_fs::{
-    FsCaps, IdCache, Located, MatchKey, PlatformFs, RawEntry, escape_display, fchmod,
-    fchown, fstat, futimens, is_partial_name, is_reserved_name, is_temp_name, lchown_at, link_at,
-    lstat_at, match_key, mkdir_at, open_dir_at, open_file_ro, open_file_temp, partial_name_for,
-    readlink_at, remove_dir_tree, rename_at, symlink_at, temp_name_for, unlink_at,
-    utimens_at_nofollow,
+    FsCaps, IdCache, Located, MatchKey, PlatformFs, RawEntry, escape_display, fchmod, fchown,
+    fstat, futimens, is_partial_name, is_reserved_name, is_temp_name, lchown_at, link_at, lstat_at,
+    match_key, mkdir_at, open_dir_at, open_file_ro, open_file_temp, partial_name_for, readlink_at,
+    remove_dir_tree, rename_at, symlink_at, temp_name_for, unlink_at, utimens_at_nofollow,
 };
 use srsync_proto::{
     Action, BatchItem, CompareMode, Decision, DirListing, Entry, EntryKind, ErrorCode, Event,
     EventLevel, FileErrorKind, FileId, Item, ItemChange, ListEnd, ListFrame,
     MAX_CHUNKS_PER_SIG_PART, MAX_DATA, MAX_DEPTH, MAX_ENTRIES_PER_LISTING, MAX_SYMLINK_TARGET,
-    MAX_XATTR_NAMES, MAX_XATTRS_BYTES, Phase, Reason, RequestFrame, Role, Timestamp,
-    TransferFrame, TransferMode, WarnCode, codec, read_frame, stream_kind, validate_name,
-    write_frame_async,
+    MAX_XATTR_NAMES, MAX_XATTRS_BYTES, Phase, Reason, RequestFrame, Role, Timestamp, TransferFrame,
+    TransferMode, WarnCode, codec, read_frame, stream_kind, validate_name, write_frame_async,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Semaphore, mpsc};
@@ -169,7 +167,10 @@ impl DirTable {
         let mut cur = id;
         while cur != FileId(0) {
             let info = self.dirs.get(&cur).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, format!("unknown dir FileId({})", cur.0))
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("unknown dir FileId({})", cur.0),
+                )
             })?;
             comps.push(info.name.as_slice());
             cur = info.parent.unwrap_or(FileId(0));
@@ -209,18 +210,25 @@ struct RemoteIdMap {
     users: HashMap<u32, String>,
     groups: HashMap<u32, String>,
     cache: IdCache,
+    force_uid: Option<u32>,
+    force_gid: Option<u32>,
 }
 
 impl RemoteIdMap {
-    fn new() -> Self {
+    fn new(policy: &crate::ReceivePolicy) -> Self {
         Self {
             users: HashMap::new(),
             groups: HashMap::new(),
             cache: IdCache::new(),
+            force_uid: policy.force_uid,
+            force_gid: policy.force_gid,
         }
     }
 
     fn resolve_uid(&self, remote_uid: u32, numeric: bool) -> u32 {
+        if let Some(uid) = self.force_uid {
+            return uid;
+        }
         if numeric {
             return remote_uid;
         }
@@ -231,6 +239,9 @@ impl RemoteIdMap {
     }
 
     fn resolve_gid(&self, remote_gid: u32, numeric: bool) -> u32 {
+        if let Some(gid) = self.force_gid {
+            return gid;
+        }
         if numeric {
             return remote_gid;
         }
@@ -243,22 +254,13 @@ impl RemoteIdMap {
 
 enum DestTarget {
     /// Normal directory destination; optional `deferred_dir` means create on first need (or rename if single file).
-    ReadyDir {
-        fd: OwnedFd,
-        protected_root: bool,
-    },
+    ReadyDir { fd: OwnedFd, protected_root: bool },
     /// Destination path's last component does not exist yet (no trailing slash): wait for root listing
     /// to distinguish single-file rename vs new directory!
-    DeferredMissing {
-        parent_fd: OwnedFd,
-        name: Vec<u8>,
-    },
+    DeferredMissing { parent_fd: OwnedFd, name: Vec<u8> },
     /// Destination path's last component is an existing file or symlink (no trailing slash):
     /// single-file rename case.
-    SingleFileTarget {
-        parent_fd: OwnedFd,
-        name: Vec<u8>,
-    },
+    SingleFileTarget { parent_fd: OwnedFd, name: Vec<u8> },
 }
 
 fn prepare_destination(ctx: &SessionCtx, dest: &DestSpec) -> Result<DestTarget, EngineError> {
@@ -378,7 +380,7 @@ pub async fn run_receiver(
     // Accept the unidirectional list stream from the sender.
     let mut list_stream = tokio::select! {
         biased;
-        _ = ctx.cancel.cancelled() => return Err(EngineError::Cancelled),
+        _ = ctx.cancel.cancelled() => return Err(EngineError::Canceled),
         res = ctx.link.accept_uni() => res.map_err(EngineError::Link)?,
     };
 
@@ -409,7 +411,9 @@ pub async fn run_receiver(
     let list_pump = tokio::spawn(async move {
         let res = pump_in(&mut list_stream, slab_tx, PUMP_SLAB).await;
         if let Ok(bytes) = res {
-            stats_list.xfer_list_bytes.fetch_add(bytes, Ordering::Relaxed);
+            stats_list
+                .xfer_list_bytes
+                .fetch_add(bytes, Ordering::Relaxed);
         }
         res.map_err(EngineError::Link)
     });
@@ -420,7 +424,12 @@ pub async fn run_receiver(
         let cr = ChannelReader::new(slab_rx);
         if list_zstd {
             match zstd::stream::read::Decoder::new(cr) {
-                Ok(mut dec) => decode_list_loop(&mut dec, &frame_tx, &cancel_dec),
+                Ok(mut dec) => match dec.window_log_max(24) {
+                    Ok(()) => decode_list_loop(&mut dec, &frame_tx, &cancel_dec),
+                    Err(e) => {
+                        let _ = frame_tx.blocking_send(Err(EngineError::Protocol(e.to_string())));
+                    }
+                },
                 Err(e) => {
                     let _ = frame_tx.blocking_send(Err(EngineError::Protocol(e.to_string())));
                 }
@@ -434,24 +443,35 @@ pub async fn run_receiver(
     // Read Begin frame first.
     let begin_root = match tokio::select! {
         biased;
-        _ = ctx.cancel.cancelled() => return Err(EngineError::Cancelled),
+        _ = ctx.cancel.cancelled() => return Err(EngineError::Canceled),
         res = frame_rx.recv() => res,
     } {
         Some(Ok(ListFrame::Begin { root })) => root,
-        Some(Ok(_)) => return Err(EngineError::Protocol("first list frame must be Begin".into())),
+        Some(Ok(_)) => {
+            return Err(EngineError::Protocol(
+                "first list frame must be Begin".into(),
+            ));
+        }
         Some(Err(e)) => return Err(e),
-        None => return Err(EngineError::Protocol("list stream ended before Begin".into())),
+        None => {
+            return Err(EngineError::Protocol(
+                "list stream ended before Begin".into(),
+            ));
+        }
     };
 
-    let mut id_map = RemoteIdMap::new();
+    let mut begin_root = begin_root;
+    if let Some(root) = &mut begin_root
+        && ctx.receive_policy.sanitize_entry(root)
+    {
+        emit_policy_warning(&ctx, None, "restricted root metadata from sender");
+    }
+    let mut id_map = RemoteIdMap::new(&ctx.receive_policy);
     let mut deferred_frames: VecDeque<ListFrame> = VecDeque::new();
 
     // Buffer until we know the root listing (needed if DestTarget is DeferredMissing or SingleFileTarget).
     let (dir_table, rename_override, root_virtual_absent) = match dest_target {
-        DestTarget::ReadyDir {
-            fd,
-            protected_root,
-        } => {
+        DestTarget::ReadyDir { fd, protected_root } => {
             let mut dt = DirTable::new(fd, protected_root);
             if let Some(d0) = dt.dirs.get_mut(&FileId(0)) {
                 d0.meta = begin_root;
@@ -465,7 +485,7 @@ pub async fn run_receiver(
             loop {
                 let next = tokio::select! {
                     biased;
-                    _ = ctx.cancel.cancelled() => return Err(EngineError::Cancelled),
+                    _ = ctx.cancel.cancelled() => return Err(EngineError::Canceled),
                     res = frame_rx.recv() => res,
                 };
                 let Some(item) = next else {
@@ -489,9 +509,7 @@ pub async fn run_receiver(
                                 && dl
                                     .entries
                                     .first()
-                                    .map(|e| {
-                                        matches!(e.kind, EntryKind::File | EntryKind::Symlink)
-                                    })
+                                    .map(|e| matches!(e.kind, EntryKind::File | EntryKind::Symlink))
                                     .unwrap_or(false);
                             deferred_frames.push_back(frame);
                             break;
@@ -546,9 +564,7 @@ pub async fn run_receiver(
     let fs_caps = if ctx.options.dry_run || root_virtual_absent {
         FsCaps::default()
     } else {
-        ctx.fs
-            .probe(dir_table.root_fd.as_fd())
-            .unwrap_or_default()
+        ctx.fs.probe(dir_table.root_fd.as_fd()).unwrap_or_default()
     };
 
     let mut dir_table = dir_table;
@@ -574,14 +590,14 @@ pub async fn run_receiver(
 
     loop {
         if ctx.cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
+            return Err(EngineError::Canceled);
         }
         let next_frame = if let Some(f) = deferred_frames.pop_front() {
             Some(Ok(f))
         } else {
             tokio::select! {
                 biased;
-                _ = ctx.cancel.cancelled() => return Err(EngineError::Cancelled),
+                _ = ctx.cancel.cancelled() => return Err(EngineError::Canceled),
                 res = frame_rx.recv() => res,
             }
         };
@@ -603,7 +619,8 @@ pub async fn run_receiver(
             }
             ListFrame::SourceError { dir, name, message } => {
                 let p = dir_table.full_rel_path(dir, &name);
-                ctx.stats.record_error(format!("{}: {message}", escape_display(&p)));
+                ctx.stats
+                    .record_error(format!("{}: {message}", escape_display(&p)));
                 ctx.events.counters.errors.fetch_add(1, Ordering::Relaxed);
                 ctx.events.emit(Event::Error {
                     path: Some(p),
@@ -611,8 +628,18 @@ pub async fn run_receiver(
                     message,
                 });
             }
-            ListFrame::Dir(listing) => {
+            ListFrame::Dir(mut listing) => {
                 validate_listing(&listing, &dir_table, &mut seen_ids)?;
+                for entry in &mut listing.entries {
+                    if ctx.receive_policy.sanitize_entry(entry) {
+                        let path = dir_table.full_rel_path(listing.dir, &entry.name);
+                        emit_policy_warning(
+                            &ctx,
+                            Some(path),
+                            "restricted file metadata from sender",
+                        );
+                    }
+                }
                 // Gate child listings until their parent directory is compared (root FileId(0) is always ready).
                 let parent_ready = listing.dir == FileId(0) || compared_dirs.contains(&listing.dir);
                 if !parent_ready {
@@ -690,7 +717,9 @@ pub async fn run_receiver(
     }
 
     let Some(list_end) = list_end else {
-        return Err(EngineError::Protocol("list stream ended without End frame".into()));
+        return Err(EngineError::Protocol(
+            "list stream ended without End frame".into(),
+        ));
     };
     if !gated.is_empty() {
         return Err(EngineError::Protocol(
@@ -772,8 +801,10 @@ pub async fn run_receiver(
                     }
                     Err(e) => {
                         let _ = unlink_at(dst_dir.as_fd(), &tmp, false);
-                        ctx.stats
-                            .record_error(format!("{}: link failed: {e}", escape_display(&hl.rel_path)));
+                        ctx.stats.record_error(format!(
+                            "{}: link failed: {e}",
+                            escape_display(&hl.rel_path)
+                        ));
                         ctx.events.counters.errors.fetch_add(1, Ordering::Relaxed);
                         ctx.events.emit(Event::Error {
                             path: Some(hl.rel_path),
@@ -796,7 +827,7 @@ pub async fn run_receiver(
             .store(del_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
-    // Bottom-up directory finalisation (§8.7, respecting `protect_root` §13.3).
+    // Bottom-up directory finalization (§8.7, respecting `protect_root` §13.3).
     if !ctx.options.dry_run {
         ctx.events.emit(Event::Phase(Phase::Finalising));
         let fin_t0 = Instant::now();
@@ -809,7 +840,7 @@ pub async fn run_receiver(
     ctx.events.emit(Event::Phase(Phase::Done));
 
     if ctx.cancel.is_cancelled() {
-        return Err(EngineError::Cancelled);
+        return Err(EngineError::Canceled);
     }
 
     Ok(ctx
@@ -865,7 +896,9 @@ fn validate_listing(
         )));
     };
     if parent_info.depth + 1 > MAX_DEPTH {
-        return Err(EngineError::Protocol("directory depth exceeds MAX_DEPTH".into()));
+        return Err(EngineError::Protocol(
+            "directory depth exceeds MAX_DEPTH".into(),
+        ));
     }
     for (i, e) in dl.entries.iter().enumerate() {
         let fid = FileId(dl.first.0 + i as u64);
@@ -927,16 +960,18 @@ fn compare_directory(
     let dir_fd = if dir_virtual {
         None
     } else {
-        Some(dir_table.open_dir_fd(dir_id).map_err(|e| EngineError::Io {
-            op: "open",
-            path: escape_display(
-                dir_table
-                    .dirs
-                    .get(&dir_id)
-                    .map(|d| d.rel_path.as_slice())
-                    .unwrap_or(b""),
-            ),
-            source: e,
+        Some(dir_table.open_dir_fd(dir_id).map_err(|e| {
+            EngineError::Io {
+                op: "open",
+                path: escape_display(
+                    dir_table
+                        .dirs
+                        .get(&dir_id)
+                        .map(|d| d.rel_path.as_slice())
+                        .unwrap_or(b""),
+                ),
+                source: e,
+            }
         })?)
     };
 
@@ -982,6 +1017,27 @@ fn compare_directory(
             continue;
         }
         if is_partial_name(&d.name) {
+            let expired = ctx.receive_policy.max_partial_age.is_some_and(|age| {
+                now_secs.saturating_sub(d.mtime.secs) > age.as_secs().min(i64::MAX as u64) as i64
+            });
+            if expired {
+                if !ctx.options.dry_run
+                    && let Some(ref fd) = dir_fd
+                    && unlink_at(fd.as_fd(), &d.name, false).is_ok()
+                {
+                    ctx.stats.disk_unlinks.fetch_add(1, Ordering::Relaxed);
+                }
+                emit_policy_warning(
+                    ctx,
+                    Some(dir_table.full_rel_path(dir_id, &d.name)),
+                    if ctx.options.dry_run {
+                        "would discard expired partial file"
+                    } else {
+                        "discarded expired partial file"
+                    },
+                );
+                continue;
+            }
             partials.insert(d.name.clone(), d);
             continue;
         }
@@ -1031,6 +1087,24 @@ fn compare_directory(
 
         let existing = dest_by_key.get(&key);
 
+        if ctx.receive_policy.append_only
+            && existing.is_some_and(|current| {
+                entry.kind != EntryKind::Dir || current.kind != EntryKind::Dir
+            })
+        {
+            ctx.stats.dec_skipped.fetch_add(1, Ordering::Relaxed);
+            emit_decision(
+                ctx,
+                &rel_path,
+                entry.kind,
+                entry.size,
+                Action::Skip,
+                Reason::IgnoreExisting,
+                None,
+            );
+            continue;
+        }
+
         // Special files: listed, skipped, reported (§8.4).
         if entry.kind == EntryKind::Special {
             ctx.stats.dec_skipped.fetch_add(1, Ordering::Relaxed);
@@ -1055,6 +1129,21 @@ fn compare_directory(
 
         // Size bounds filter for regular files (§8.4).
         if entry.kind == EntryKind::File {
+            if let Some(max) = ctx.receive_policy.max_file_size
+                && entry.size > max
+            {
+                ctx.stats.dec_skipped.fetch_add(1, Ordering::Relaxed);
+                emit_decision(
+                    ctx,
+                    &rel_path,
+                    entry.kind,
+                    entry.size,
+                    Action::Skip,
+                    Reason::SizeOutOfRange,
+                    None,
+                );
+                continue;
+            }
             if let Some(min) = ctx.options.min_size
                 && entry.size < min
             {
@@ -1150,7 +1239,15 @@ fn compare_directory(
             new_child_dirs.push(fid);
 
             if created {
-                emit_decision(ctx, &rel_path, EntryKind::Dir, 0, Action::Mkdir, Reason::New, None);
+                emit_decision(
+                    ctx,
+                    &rel_path,
+                    EntryKind::Dir,
+                    0,
+                    Action::Mkdir,
+                    Reason::New,
+                    None,
+                );
                 ctx.events.emit(Event::Item(Box::new(Item {
                     path: rel_path,
                     kind: EntryKind::Dir,
@@ -1168,7 +1265,15 @@ fn compare_directory(
                     dry_run: ctx.options.dry_run,
                 })));
             } else {
-                emit_decision(ctx, &rel_path, EntryKind::Dir, 0, Action::UpToDate, Reason::Same, None);
+                emit_decision(
+                    ctx,
+                    &rel_path,
+                    EntryKind::Dir,
+                    0,
+                    Action::UpToDate,
+                    Reason::Same,
+                    None,
+                );
             }
             continue;
         }
@@ -1180,6 +1285,31 @@ fn compare_directory(
                 .as_ref()
                 .and_then(|ex| ex.link_target.as_deref())
                 .unwrap_or(b"");
+            let rejected = match ctx.receive_policy.symlinks {
+                crate::SymlinkPolicy::Keep => false,
+                crate::SymlinkPolicy::Safe => {
+                    !ctx.receive_policy.symlink_is_safe(target, &rel_path)
+                }
+                crate::SymlinkPolicy::Refuse => true,
+            };
+            if rejected {
+                ctx.stats.dec_skipped.fetch_add(1, Ordering::Relaxed);
+                emit_decision(
+                    ctx,
+                    &rel_path,
+                    EntryKind::Symlink,
+                    0,
+                    Action::Skip,
+                    Reason::SymlinkSkipped,
+                    None,
+                );
+                emit_policy_warning(
+                    ctx,
+                    Some(rel_path),
+                    "symbolic link rejected by receiver policy",
+                );
+                continue;
+            }
             if ctx.options.ignore_existing && existing.is_some() {
                 ctx.stats.dec_skipped.fetch_add(1, Ordering::Relaxed);
                 emit_decision(
@@ -1258,7 +1388,9 @@ fn compare_directory(
                     if ctx.options.delete {
                         let root_dev = fstat(fd.as_fd()).map(|s| s.dev).unwrap_or(0);
                         let (mut df, mut dd) = (0, 0);
-                        if let Err(e) = remove_dir_tree(fd.as_fd(), &d.name, root_dev, &mut df, &mut dd) {
+                        if let Err(e) =
+                            remove_dir_tree(fd.as_fd(), &d.name, root_dev, &mut df, &mut dd)
+                        {
                             record_dest_err(ctx, &rel_path, "rmdir", e);
                             continue;
                         }
@@ -1288,16 +1420,16 @@ fn compare_directory(
                 if ctx.options.preserve.times {
                     let _ = utimens_at_nofollow(fd.as_fd(), &dest_name, entry.mtime);
                 }
-                if ctx.options.preserve.owner || ctx.options.preserve.group {
-                    let uid = ctx
-                        .options
-                        .preserve
-                        .owner
+                if ctx.receive_policy.force_uid.is_some()
+                    || ctx.receive_policy.force_gid.is_some()
+                    || ctx.options.preserve.owner
+                    || ctx.options.preserve.group
+                {
+                    let uid = (ctx.receive_policy.force_uid.is_some()
+                        || ctx.options.preserve.owner)
                         .then(|| id_map.resolve_uid(entry.uid, ctx.options.numeric_ids));
-                    let gid = ctx
-                        .options
-                        .preserve
-                        .group
+                    let gid = (ctx.receive_policy.force_gid.is_some()
+                        || ctx.options.preserve.group)
                         .then(|| id_map.resolve_gid(entry.gid, ctx.options.numeric_ids));
                     let _ = lchown_at(fd.as_fd(), &dest_name, uid, gid);
                 }
@@ -1517,7 +1649,8 @@ fn compare_directory(
             && !ctx.options.whole_file
             && (entry.size >= DELTA_MIN_SIZE
                 || has_partial
-                || (ctx.options.compare == CompareMode::Checksum && entry.size > SMALL_FILE_THRESHOLD));
+                || (ctx.options.compare == CompareMode::Checksum
+                    && entry.size > SMALL_FILE_THRESHOLD));
 
         let (mode, checksum_have) = if entry.size <= SMALL_FILE_THRESHOLD && !has_partial {
             let have = if ctx.options.compare == CompareMode::Checksum
@@ -1560,7 +1693,15 @@ fn compare_directory(
             TransferMode::Whole => Action::Whole,
             TransferMode::Delta => Action::Delta,
         };
-        emit_decision(ctx, &rel_path, EntryKind::File, entry.size, action, reason, None);
+        emit_decision(
+            ctx,
+            &rel_path,
+            EntryKind::File,
+            entry.size,
+            action,
+            reason,
+            None,
+        );
 
         if ctx.options.dry_run {
             ctx.stats.xfer_files.fetch_add(1, Ordering::Relaxed);
@@ -1592,9 +1733,7 @@ fn compare_directory(
             continue;
         }
 
-        let target_name = existing_file
-            .map(|d| d.name.clone())
-            .unwrap_or(dest_name);
+        let target_name = existing_file.map(|d| d.name.clone()).unwrap_or(dest_name);
 
         transfer_jobs.push(FileTransferJob {
             file_id: fid,
@@ -1632,7 +1771,7 @@ fn compare_directory(
     }
 
     // Collect extraneous destination entries for `--delete` (skip when single-file rename mode!).
-    if ctx.options.delete && rename_override.is_none() {
+    if ctx.options.delete && !ctx.receive_policy.append_only && rename_override.is_none() {
         for (k, d) in dest_by_key {
             if matched_dest_keys.contains(&k) || is_reserved_name(&d.name) {
                 continue;
@@ -1673,7 +1812,7 @@ fn check_and_apply_meta_only(
         ch.perms = true;
         need_perms = true;
     }
-    let want_uid = if ctx.options.preserve.owner {
+    let want_uid = if ctx.receive_policy.force_uid.is_some() || ctx.options.preserve.owner {
         let u = id_map.resolve_uid(src.uid, ctx.options.numeric_ids);
         if u != dest.uid {
             ch.owner = true;
@@ -1683,7 +1822,7 @@ fn check_and_apply_meta_only(
     } else {
         None
     };
-    let want_gid = if ctx.options.preserve.group {
+    let want_gid = if ctx.receive_policy.force_gid.is_some() || ctx.options.preserve.group {
         let g = id_map.resolve_gid(src.gid, ctx.options.numeric_ids);
         if g != dest.gid {
             ch.group = true;
@@ -1773,13 +1912,13 @@ async fn execute_transfers(
 
     for unit in units {
         if ctx.cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
+            return Err(EngineError::Canceled);
         }
         let permit = sem
             .clone()
             .acquire_owned()
             .await
-            .map_err(|_| EngineError::Cancelled)?;
+            .map_err(|_| EngineError::Canceled)?;
         let t_ctx = ctx.clone();
         let t_dirs = dir_table.clone();
         let t_ids = id_map.clone();
@@ -1792,12 +1931,17 @@ async fn execute_transfers(
             let _permit = permit;
             match unit {
                 WorkUnit::Batch(batch) => {
-                    t_ctx.stats.xfer_batch_streams.fetch_add(1, Ordering::Relaxed);
+                    t_ctx
+                        .stats
+                        .xfer_batch_streams
+                        .fetch_add(1, Ordering::Relaxed);
                     run_batch_transfer(t_ctx, t_dirs, t_ids, batch, t_apply, t_inst, t_rereq).await
                 }
                 WorkUnit::Single(job) => {
-                    run_single_transfer(t_ctx, t_dirs, t_ids, *job, t_sig, t_apply, t_inst, t_rereq, 0)
-                        .await
+                    run_single_transfer(
+                        t_ctx, t_dirs, t_ids, *job, t_sig, t_apply, t_inst, t_rereq, 0,
+                    )
+                    .await
                 }
             }
         });
@@ -1818,7 +1962,7 @@ async fn execute_transfers(
         .unwrap_or_default();
     for mut job in retries.drain(..) {
         if ctx.cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
+            return Err(EngineError::Canceled);
         }
         job.mode = TransferMode::Whole;
         let dummy = Arc::new(Mutex::new(Vec::new()));
@@ -1903,10 +2047,12 @@ async fn run_batch_transfer(
     let worker_res = tokio::task::spawn_blocking(move || -> Result<(), EngineError> {
         let cr = ChannelReader::new(slab_rx).with_meter(apply_meter.clone());
         let mut reader: Box<dyn Read> = if use_zstd {
-            Box::new(
-                zstd::stream::read::Decoder::new(cr)
-                    .map_err(|e| EngineError::Protocol(e.to_string()))?,
-            )
+            let mut decoder = zstd::stream::read::Decoder::new(cr)
+                .map_err(|e| EngineError::Protocol(e.to_string()))?;
+            decoder
+                .window_log_max(24)
+                .map_err(|e| EngineError::Protocol(e.to_string()))?;
+            Box::new(decoder)
         } else {
             Box::new(cr)
         };
@@ -1915,7 +2061,7 @@ async fn run_batch_transfer(
 
         for job in batch {
             if ctx.cancel.is_cancelled() {
-                return Err(EngineError::Cancelled);
+                return Err(EngineError::Canceled);
             }
             let t0 = Instant::now();
             match read_frame::<_, TransferFrame>(&mut reader, &mut scratch)
@@ -1985,9 +2131,7 @@ async fn run_batch_transfer(
                                 t0.elapsed(),
                                 &installed,
                             );
-                            if changed_during_read
-                                && let Ok(mut g) = re_request.lock()
-                            {
+                            if changed_during_read && let Ok(mut g) = re_request.lock() {
                                 g.push(job);
                             }
                             done_bytes += logical;
@@ -1995,7 +2139,9 @@ async fn run_batch_transfer(
                         }
                         ApplyOutcome::Unchanged { .. } => {}
                         ApplyOutcome::VerifyFailed => {
-                            ctx.stats.xfer_verify_failures.fetch_add(1, Ordering::Relaxed);
+                            ctx.stats
+                                .xfer_verify_failures
+                                .fetch_add(1, Ordering::Relaxed);
                             if let Ok(mut g) = re_request.lock() {
                                 g.push(job);
                             }
@@ -2010,7 +2156,9 @@ async fn run_batch_transfer(
                     apply_meter.inc_items(1);
                 }
                 Some(_) => {
-                    return Err(EngineError::Protocol("unexpected frame in batch response".into()));
+                    return Err(EngineError::Protocol(
+                        "unexpected frame in batch response".into(),
+                    ));
                 }
                 None => {
                     return Err(EngineError::Protocol("truncated batch response".into()));
@@ -2023,7 +2171,9 @@ async fn run_batch_transfer(
             .map_err(|e| EngineError::Protocol(e.to_string()))?
         {
             Some(TransferFrame::StreamEnd) => Ok(()),
-            _ => Err(EngineError::Protocol("missing StreamEnd after batch".into())),
+            _ => Err(EngineError::Protocol(
+                "missing StreamEnd after batch".into(),
+            )),
         }
     })
     .await
@@ -2048,7 +2198,7 @@ async fn run_single_transfer(
     let mut verify_attempt = 0u8;
     loop {
         if ctx.cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
+            return Err(EngineError::Canceled);
         }
         let active_guard = Arc::new(ctx.events.counters.start_active(
             job.rel_path.clone(),
@@ -2193,10 +2343,12 @@ async fn run_single_transfer(
         let outcome = tokio::task::spawn_blocking(move || -> Result<ApplyOutcome, EngineError> {
             let cr = ChannelReader::new(slab_rx).with_meter(w_meter.clone());
             let mut reader: Box<dyn Read> = if use_zstd {
-                Box::new(
-                    zstd::stream::read::Decoder::new(cr)
-                        .map_err(|e| EngineError::Protocol(e.to_string()))?,
-                )
+                let mut decoder = zstd::stream::read::Decoder::new(cr)
+                    .map_err(|e| EngineError::Protocol(e.to_string()))?;
+                decoder
+                    .window_log_max(24)
+                    .map_err(|e| EngineError::Protocol(e.to_string()))?;
+                Box::new(decoder)
             } else {
                 Box::new(cr)
             };
@@ -2227,7 +2379,9 @@ async fn run_single_transfer(
                     )?
                 }
                 Some(_) => {
-                    return Err(EngineError::Protocol("unexpected initial transfer frame".into()));
+                    return Err(EngineError::Protocol(
+                        "unexpected initial transfer frame".into(),
+                    ));
                 }
                 None => return Err(EngineError::Protocol("empty transfer response".into())),
             };
@@ -2326,14 +2480,19 @@ async fn run_single_transfer(
                 return Ok(());
             }
             ApplyOutcome::VerifyFailed => {
-                ctx.stats.xfer_verify_failures.fetch_add(1, Ordering::Relaxed);
+                ctx.stats
+                    .xfer_verify_failures
+                    .fetch_add(1, Ordering::Relaxed);
                 if verify_attempt < MAX_VERIFY_RETRIES {
                     verify_attempt += 1;
                     ctx.stats.xfer_retries.fetch_add(1, Ordering::Relaxed);
                     job.mode = TransferMode::Whole;
                     continue;
                 }
-                let msg = format!("{}: BLAKE3 verification failed after retries", escape_display(&job.rel_path));
+                let msg = format!(
+                    "{}: BLAKE3 verification failed after retries",
+                    escape_display(&job.rel_path)
+                );
                 ctx.stats.record_error(msg.clone());
                 ctx.events.counters.errors.fetch_add(1, Ordering::Relaxed);
                 ctx.events.emit(Event::Error {
@@ -2436,7 +2595,8 @@ impl<'a> LazyOutput<'a> {
         let mut f = open_file_temp(self.dir_fd, &self.tmp_name)?;
         let _ = self.fs.preallocate(f.as_fd(), self.expected_size);
         if self.identity_prefix > 0 {
-            let b0 = basis0.ok_or_else(|| io::Error::other("missing basis 0 during materialise"))?;
+            let b0 =
+                basis0.ok_or_else(|| io::Error::other("missing basis 0 during materialise"))?;
             copy_from_basis_hashing(b0, 0, self.identity_prefix, &mut f, hasher)?;
             self.written += self.identity_prefix;
             self.identity_prefix = 0;
@@ -2461,7 +2621,12 @@ impl<'a> LazyOutput<'a> {
         }
     }
 
-    fn handle_interrupt(mut self, partial: bool, dest_name: &[u8], stats: &crate::stats::StatsCollector) {
+    fn handle_interrupt(
+        mut self,
+        partial: bool,
+        dest_name: &[u8],
+        stats: &crate::stats::StatsCollector,
+    ) {
         if self.file.take().is_some() {
             if partial && self.written >= PARTIAL_MIN_SIZE {
                 let pname = partial_name_for(dest_name);
@@ -2515,6 +2680,7 @@ fn apply_opened_file<R: Read>(
     basis_files: &[File],
     active: Option<&crate::events::ActiveGuard>,
 ) -> Result<ApplyOutcome, EngineError> {
+    enforce_file_size_limit(ctx.receive_policy.max_file_size, expected_size)?;
     let dir_fd = match dir_table.open_dir_fd(job.dir_id) {
         Ok(fd) => fd,
         Err(e) => return Ok(ApplyOutcome::DestError(e)),
@@ -2537,7 +2703,7 @@ fn apply_opened_file<R: Read>(
     loop {
         if ctx.cancel.is_cancelled() {
             out.handle_interrupt(ctx.options.partial, &job.dest_name, &ctx.stats);
-            return Err(EngineError::Cancelled);
+            return Err(EngineError::Canceled);
         }
         let frame = match read_frame::<_, TransferFrame>(reader, scratch) {
             Ok(Some(f)) => f,
@@ -2557,6 +2723,13 @@ fn apply_opened_file<R: Read>(
                 if len > MAX_DATA {
                     out.discard();
                     return Err(EngineError::Protocol("Data frame exceeds MAX_DATA".into()));
+                }
+                if let Err(error) = enforce_file_size_limit(
+                    ctx.receive_policy.max_file_size,
+                    progress_done.saturating_add(len as u64),
+                ) {
+                    out.discard();
+                    return Err(error);
                 }
                 payload_buf.resize(len, 0);
                 if let Err(e) = reader.read_exact(&mut payload_buf) {
@@ -2613,6 +2786,13 @@ fn apply_opened_file<R: Read>(
                 let (off, len) = idx
                     .range(basis, first, count)
                     .map_err(|e| EngineError::Protocol(e.to_string()))?;
+                if let Err(error) = enforce_file_size_limit(
+                    ctx.receive_policy.max_file_size,
+                    progress_done.saturating_add(len),
+                ) {
+                    out.discard();
+                    return Err(error);
+                }
                 if out.is_identity_so_far(basis, off) {
                     out.extend_identity(len);
                 } else {
@@ -2654,6 +2834,10 @@ fn apply_opened_file<R: Read>(
                 hash,
                 changed_during_read,
             } => {
+                if let Err(error) = enforce_file_size_limit(ctx.receive_policy.max_file_size, len) {
+                    out.discard();
+                    return Err(error);
+                }
                 // Lazy materialisation: if pure identity matches basis 0 completely, verify its
                 // BLAKE3 hash without rewriting the file (§8.7)!
                 if out.is_pure_identity(len, job.dest_size)
@@ -2702,16 +2886,16 @@ fn apply_opened_file<R: Read>(
                 let Some(file) = out.file.take() else {
                     return Ok(ApplyOutcome::VerifyFailed);
                 };
-                if ctx.options.preserve.owner || ctx.options.preserve.group {
-                    let uid = ctx
-                        .options
-                        .preserve
-                        .owner
+                if ctx.receive_policy.force_uid.is_some()
+                    || ctx.receive_policy.force_gid.is_some()
+                    || ctx.options.preserve.owner
+                    || ctx.options.preserve.group
+                {
+                    let uid = (ctx.receive_policy.force_uid.is_some()
+                        || ctx.options.preserve.owner)
                         .then(|| id_map.resolve_uid(job.entry.uid, ctx.options.numeric_ids));
-                    let gid = ctx
-                        .options
-                        .preserve
-                        .group
+                    let gid = (ctx.receive_policy.force_gid.is_some()
+                        || ctx.options.preserve.group)
                         .then(|| id_map.resolve_gid(job.entry.gid, ctx.options.numeric_ids));
                     if let Err(e) = fchown(file.as_fd(), uid, gid)
                         && e.kind() != io::ErrorKind::PermissionDenied
@@ -2746,8 +2930,12 @@ fn apply_opened_file<R: Read>(
                 }
                 drop(file);
 
-                if let Err(e) = rename_at(dir_fd.as_fd(), &out.tmp_name, dir_fd.as_fd(), &job.dest_name)
-                {
+                if let Err(e) = rename_at(
+                    dir_fd.as_fd(),
+                    &out.tmp_name,
+                    dir_fd.as_fd(),
+                    &job.dest_name,
+                ) {
                     let _ = unlink_at(dir_fd.as_fd(), &out.tmp_name, false);
                     return Ok(ApplyOutcome::DestError(e));
                 }
@@ -2772,7 +2960,9 @@ fn apply_opened_file<R: Read>(
             }
             _ => {
                 out.discard();
-                return Err(EngineError::Protocol("unexpected frame in file body".into()));
+                return Err(EngineError::Protocol(
+                    "unexpected frame in file body".into(),
+                ));
             }
         }
     }
@@ -2878,9 +3068,7 @@ fn run_deletions(
         ctx.events.emit(Event::Warning {
             path: None,
             code: WarnCode::DeleteSkippedDueToErrors,
-            message: format!(
-                "IO error encountered ({source_io_errors}) -- skipping file deletion"
-            ),
+            message: format!("IO error encountered ({source_io_errors}) -- skipping file deletion"),
         });
         return;
     }
@@ -2890,9 +3078,7 @@ fn run_deletions(
         let total = count_delete_candidates(ctx.fs.as_ref(), dir_table, &deletes);
         if total > max {
             ctx.stats.max_delete_exceeded.store(true, Ordering::Relaxed);
-            let msg = format!(
-                "refusing to delete {total} entries (--max-delete={max})"
-            );
+            let msg = format!("refusing to delete {total} entries (--max-delete={max})");
             ctx.events.emit(Event::Error {
                 path: None,
                 code: ErrorCode::MaxDeleteExceeded,
@@ -2930,9 +3116,7 @@ fn run_deletions(
             Ok(()) => {
                 ctx.stats.deleted_files.fetch_add(df, Ordering::Relaxed);
                 ctx.stats.deleted_dirs.fetch_add(dd, Ordering::Relaxed);
-                ctx.stats
-                    .disk_unlinks
-                    .fetch_add(df + dd, Ordering::Relaxed);
+                ctx.stats.disk_unlinks.fetch_add(df + dd, Ordering::Relaxed);
                 ctx.events
                     .counters
                     .deleted
@@ -3009,16 +3193,14 @@ fn finalise_directories(
         let Ok(fd) = dir_table.open_dir_fd(dir_id) else {
             continue;
         };
-        if ctx.options.preserve.owner || ctx.options.preserve.group {
-            let uid = ctx
-                .options
-                .preserve
-                .owner
+        if ctx.receive_policy.force_uid.is_some()
+            || ctx.receive_policy.force_gid.is_some()
+            || ctx.options.preserve.owner
+            || ctx.options.preserve.group
+        {
+            let uid = (ctx.receive_policy.force_uid.is_some() || ctx.options.preserve.owner)
                 .then(|| id_map.resolve_uid(meta.uid, ctx.options.numeric_ids));
-            let gid = ctx
-                .options
-                .preserve
-                .group
+            let gid = (ctx.receive_policy.force_gid.is_some() || ctx.options.preserve.group)
                 .then(|| id_map.resolve_gid(meta.gid, ctx.options.numeric_ids));
             let _ = fchown(fd.as_fd(), uid, gid);
         }
@@ -3036,6 +3218,25 @@ fn finalise_directories(
                 .fetch_add(t_s.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
     }
+}
+
+fn enforce_file_size_limit(maximum: Option<u64>, size: u64) -> Result<(), EngineError> {
+    if maximum.is_some_and(|max| size > max) {
+        return Err(EngineError::Protocol(
+            "transfer exceeds the receiver's maximum file size".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn emit_policy_warning(ctx: &SessionCtx, path: Option<Vec<u8>>, message: &str) {
+    ctx.stats.warnings.fetch_add(1, Ordering::Relaxed);
+    ctx.events.counters.warnings.fetch_add(1, Ordering::Relaxed);
+    ctx.events.emit(Event::Warning {
+        path,
+        code: WarnCode::General,
+        message: message.to_string(),
+    });
 }
 
 fn emit_decision(
@@ -3100,4 +3301,32 @@ fn record_dest_err(ctx: &SessionCtx, rel_path: &[u8], op: &str, err: io::Error) 
         code,
         message: msg,
     });
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::{EngineError, RemoteIdMap, enforce_file_size_limit};
+    use crate::ReceivePolicy;
+
+    #[test]
+    fn maximum_file_size_enforces_boundary_for_declared_and_streamed_sizes() {
+        assert!(enforce_file_size_limit(Some(4), 4).is_ok());
+        assert!(enforce_file_size_limit(None, u64::MAX).is_ok());
+        assert!(matches!(
+            enforce_file_size_limit(Some(4), 5),
+            Err(EngineError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn forced_owner_mapping_overrides_peer_numeric_ids() {
+        let policy = ReceivePolicy {
+            force_uid: Some(1234),
+            force_gid: Some(5678),
+            ..ReceivePolicy::default()
+        };
+        let id_map = RemoteIdMap::new(&policy);
+        assert_eq!(id_map.resolve_uid(42, true), 1234);
+        assert_eq!(id_map.resolve_gid(84, true), 5678);
+    }
 }

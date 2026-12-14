@@ -11,13 +11,17 @@ use srsync_cli::config::{
     ClientConfigFile, expand_tilde, parse_congestion, parse_duration, parse_size,
 };
 use srsync_cli::daemon::{
-    authorize, check_policy, load_and_validate_daemon_config, visible_modules,
+    authorize, check_policy, effective_max_delete, load_and_validate_daemon_config, visible_modules,
 };
 use srsync_cli::exit::*;
-use srsync_cli::operand::{LsTarget, Operand, SyncPlan, build_sync_plan, parse_ls_target, parse_operand};
+use srsync_cli::operand::{
+    LsTarget, Operand, SyncPlan, build_sync_plan, parse_ls_target, parse_operand,
+};
 use srsync_cli::report::*;
 use srsync_engine::EngineError;
-use srsync_net::{Congestion, Identity, KeyAlgorithm, NetError, authorize_key_in_file};
+use srsync_net::{
+    Congestion, Identity, KeyAlgorithm, MinIdentity, NetError, authorize_key_in_file,
+};
 use srsync_proto::*;
 
 #[test]
@@ -25,19 +29,31 @@ fn operand_parser_comprehensive_table() {
     // Local paths
     assert_eq!(
         parse_operand(OsStr::new("photos/")).unwrap(),
-        Operand::Local { path: PathBuf::from("photos/"), trailing_slash: true }
+        Operand::Local {
+            path: PathBuf::from("photos/"),
+            trailing_slash: true
+        }
     );
     assert_eq!(
         parse_operand(OsStr::new("./a:b/file")).unwrap(),
-        Operand::Local { path: PathBuf::from("./a:b/file"), trailing_slash: false }
+        Operand::Local {
+            path: PathBuf::from("./a:b/file"),
+            trailing_slash: false
+        }
     );
     assert_eq!(
         parse_operand(OsStr::new("/abs/a:b")).unwrap(),
-        Operand::Local { path: PathBuf::from("/abs/a:b"), trailing_slash: false }
+        Operand::Local {
+            path: PathBuf::from("/abs/a:b"),
+            trailing_slash: false
+        }
     );
     assert_eq!(
         parse_operand(OsStr::new("../local/dir/")).unwrap(),
-        Operand::Local { path: PathBuf::from("../local/dir/"), trailing_slash: true }
+        Operand::Local {
+            path: PathBuf::from("../local/dir/"),
+            trailing_slash: true
+        }
     );
 
     // Remote colon form & normalisation
@@ -130,11 +146,15 @@ fn operand_parser_comprehensive_table() {
         "remote paths start with a module name, not \"/\""
     );
     assert_eq!(
-        parse_operand(OsStr::new("nas:backup/../etc")).unwrap_err().0,
+        parse_operand(OsStr::new("nas:backup/../etc"))
+            .unwrap_err()
+            .0,
         "\"..\" is not allowed in a remote path"
     );
     assert_eq!(
-        parse_operand(OsStr::new("nas:backup/a/../b")).unwrap_err().0,
+        parse_operand(OsStr::new("nas:backup/a/../b"))
+            .unwrap_err()
+            .0,
         "\"..\" is not allowed in a remote path"
     );
     assert!(parse_operand(OsStr::new("nas:")).is_err());
@@ -236,6 +256,8 @@ fn cli_filter_order_and_config_parsers() {
     assert_eq!(parse_duration("1h").unwrap(), Duration::from_secs(3600));
     assert!(parse_duration("5d").is_err());
 
+    assert!(toml::from_str::<ClientConfigFile>("[defaults]\nunknown_option = true\n").is_err());
+
     assert_eq!(parse_congestion("cubic").unwrap(), Congestion::Cubic);
     assert_eq!(parse_congestion("BBR").unwrap(), Congestion::Bbr);
     assert!(parse_congestion("reno").is_err());
@@ -271,7 +293,10 @@ fn exit_codes_and_reporters() {
     assert_eq!(map_abort_code(AbortCode::Io), EXIT_IO);
     assert_eq!(map_abort_code(AbortCode::Cancelled), EXIT_INTERRUPTED);
 
-    let e_unauth = map_net_error(NetError::Unauthorized, Some("srsync-ml-dsa-65 SHA256:x alice"));
+    let e_unauth = map_net_error(
+        NetError::Unauthorized,
+        Some("srsync-ml-dsa-65 SHA256:x alice"),
+    );
     assert_eq!(e_unauth.code, EXIT_AUTH);
     assert!(e_unauth.message.contains("authorized_keys"));
 
@@ -286,10 +311,22 @@ fn exit_codes_and_reporters() {
     assert_eq!(e_mis.code, EXIT_AUTH);
     assert!(e_mis.message.contains("srsync key forget"));
 
-    assert_eq!(map_net_error(NetError::ConnectTimeout("h".into()), None).code, EXIT_TIMEOUT);
-    assert_eq!(map_engine_error(EngineError::Timeout, None).code, EXIT_TIMEOUT);
-    assert_eq!(map_engine_error(EngineError::Cancelled, None).code, EXIT_INTERRUPTED);
-    assert_eq!(map_engine_error(EngineError::PathError("x".into()), None).code, EXIT_PATH);
+    assert_eq!(
+        map_net_error(NetError::ConnectTimeout("h".into()), None).code,
+        EXIT_TIMEOUT
+    );
+    assert_eq!(
+        map_engine_error(EngineError::Timeout, None).code,
+        EXIT_TIMEOUT
+    );
+    assert_eq!(
+        map_engine_error(EngineError::Canceled, None).code,
+        EXIT_INTERRUPTED
+    );
+    assert_eq!(
+        map_engine_error(EngineError::PathError("x".into()), None).code,
+        EXIT_PATH
+    );
 
     let mut s = SideStats::default();
     let r = SideStats::default();
@@ -317,9 +354,18 @@ fn exit_codes_and_reporters() {
     assert_eq!(ProgressMode::parse("json").unwrap(), ProgressMode::Json);
     assert_eq!(ProgressMode::parse("off").unwrap(), ProgressMode::Off);
     assert!(ProgressMode::parse("nope").is_err());
-    assert_eq!(ProgressMode::Auto.resolve(false, true, false), ProgressMode::Bar);
-    assert_eq!(ProgressMode::Auto.resolve(false, false, false), ProgressMode::Off);
-    assert_eq!(ProgressMode::Bar.resolve(true, true, false), ProgressMode::Off);
+    assert_eq!(
+        ProgressMode::Auto.resolve(false, true, false),
+        ProgressMode::Bar
+    );
+    assert_eq!(
+        ProgressMode::Auto.resolve(false, false, false),
+        ProgressMode::Off
+    );
+    assert_eq!(
+        ProgressMode::Bar.resolve(true, true, false),
+        ProgressMode::Off
+    );
 
     let mut snap = ProgressSnapshot {
         scan_done: false,
@@ -335,7 +381,12 @@ fn exit_codes_and_reporters() {
         }],
         ..Default::default()
     };
-    for m in [ProgressMode::Off, ProgressMode::Bar, ProgressMode::Plain, ProgressMode::Json] {
+    for m in [
+        ProgressMode::Off,
+        ProgressMode::Bar,
+        ProgressMode::Plain,
+        ProgressMode::Json,
+    ] {
         let mut pr = ProgressReporter::new(m);
         pr.set_paused(true);
         pr.tick_snapshot(&snap);
@@ -358,7 +409,11 @@ fn exit_codes_and_reporters() {
     let item = Event::Item(Box::new(Item {
         path: b"a/b.txt".to_vec(),
         kind: EntryKind::File,
-        change: ItemChange { sent: true, new_entry: true, ..Default::default() },
+        change: ItemChange {
+            sent: true,
+            new_entry: true,
+            ..Default::default()
+        },
         link_target: None,
         mode: Some(TransferMode::Delta),
         logical: 4096,
@@ -377,6 +432,13 @@ fn exit_codes_and_reporters() {
         is_push: false,
     });
     assert!(vr_vv.format_event(&item).unwrap().1.contains("matched="));
+    assert_eq!(
+        vr_vv
+            .format_event(&Event::Phase(Phase::Finalising))
+            .unwrap()
+            .1,
+        "phase: Finalizing"
+    );
     assert!(
         vr_vv
             .format_event(&Event::Decision(Box::new(Decision {
@@ -393,7 +455,10 @@ fn exit_codes_and_reporters() {
     );
     assert!(
         vr_vv
-            .format_event(&Event::Deleted { path: b"old".to_vec(), kind: EntryKind::File })
+            .format_event(&Event::Deleted {
+                path: b"old".to_vec(),
+                kind: EntryKind::File
+            })
             .unwrap()
             .1
             .contains("deleting old")
@@ -455,6 +520,7 @@ fn exit_codes_and_reporters() {
     assert!(text.contains("Network (QUIC)"));
     assert!(text.contains("Estimated time saved"));
     assert!(text.contains("Bottleneck:"));
+    assert!(text.contains("finalize"));
     let json = format_stats_json(&sender, &receiver, Some(&net), 2_000_000, 8).unwrap();
     let val: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(val["schema"], 1);
@@ -466,6 +532,11 @@ fn exit_codes_and_reporters() {
     assert_eq!(fr.len(), 1);
     let dumped = fr.flush_to_temp_file().unwrap().unwrap();
     assert!(fs::read_to_string(&dumped).unwrap().contains("hello"));
+    assert_eq!(
+        fs::metadata(&dumped).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(dumped.file_name().unwrap().to_string_lossy().len() > 30);
     let _ = fs::remove_file(dumped);
     let _ = build_log_filter(Some("all,quic,scan"), 0);
     let _ = build_log_filter(None, 3);
@@ -513,6 +584,14 @@ path = "{}"
 comment = "Writable"
 read_only = false
 allow_delete = false
+max_delete = 7
+allow_suid = true
+xattr_namespaces = ["user", "trusted"]
+owner = "daemon"
+symlinks = "safe"
+append_only = false
+max_file_size = "1G"
+max_partial_age = "24h"
 allow = ["alice", "ghost"]
 
 [[module]]
@@ -530,11 +609,29 @@ allow = ["alice"]
         ),
     )
     .unwrap();
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
 
     let (cfg, _id, _ak) = load_and_validate_daemon_config(&cfg_path, None, None).unwrap();
     assert_eq!(cfg.modules.len(), 2);
     // "ghost" is not in authorized_keys -> warning
     assert_eq!(cfg.warnings.len(), 1);
+    assert_eq!(cfg.min_identity, MinIdentity::Any);
+    assert!(!cfg.modules[0].allow_delete);
+    assert_eq!(
+        cfg.modules[0].receive_policy.force_uid,
+        Some(rustix::process::geteuid().as_raw())
+    );
+    assert_eq!(cfg.modules[0].max_delete, Some(7));
+    assert_eq!(cfg.modules[0].receive_policy.max_file_size, Some(1 << 30));
+    assert_eq!(
+        cfg.modules[0].receive_policy.max_partial_age,
+        Some(Duration::from_secs(86_400))
+    );
+    assert!(cfg.modules[0].receive_policy.allow_suid);
+    assert_eq!(
+        cfg.modules[0].receive_policy.xattr_namespaces,
+        Some(vec!["user".into(), "trusted".into()])
+    );
 
     // visible_modules omits paths and filters by key_name
     assert_eq!(visible_modules(&cfg, "alice").len(), 2);
@@ -547,88 +644,250 @@ allow = ["alice"]
         caps: caps::ALL_V1,
         direction: dir,
         module: module.into(),
-        paths: vec![RemotePath { path: path.to_vec(), trailing_slash: ts }],
-        options: SessionOptions { delete: del, ..Default::default() },
+        paths: vec![RemotePath {
+            path: path.to_vec(),
+            trailing_slash: ts,
+        }],
+        options: SessionOptions {
+            delete: del,
+            ..Default::default()
+        },
         event_level: EventLevel::Errors,
     };
 
     // Unknown module and unauthorized key return IDENTICAL error!
-    let e_unknown = check_policy(&cfg, "alice", &mk_hello(Direction::Pull, "nope", b"", true, false)).unwrap_err();
-    let e_unauth = check_policy(&cfg, "bob", &mk_hello(Direction::Pull, "backup", b"", true, false)).unwrap_err();
+    let e_unknown = check_policy(
+        &cfg,
+        "alice",
+        &mk_hello(Direction::Pull, "nope", b"", true, false),
+    )
+    .unwrap_err();
+    let e_unauth = check_policy(
+        &cfg,
+        "bob",
+        &mk_hello(Direction::Pull, "backup", b"", true, false),
+    )
+    .unwrap_err();
     assert_eq!(e_unknown, e_unauth);
     assert_eq!(e_unknown.message, "module not available");
 
     // Push to read-only module refused
-    let e_ro = check_policy(&cfg, "alice", &mk_hello(Direction::Push, "media", b"", true, false)).unwrap_err();
+    let e_ro = check_policy(
+        &cfg,
+        "alice",
+        &mk_hello(Direction::Push, "media", b"", true, false),
+    )
+    .unwrap_err();
     assert_eq!(e_ro.message, "module is read-only");
 
     // Push with --delete on allow_delete=false refused; Pull with --delete is allowed (§13.3)
-    let e_del = check_policy(&cfg, "alice", &mk_hello(Direction::Push, "backup", b"", true, true)).unwrap_err();
+    let e_del = check_policy(
+        &cfg,
+        "alice",
+        &mk_hello(Direction::Push, "backup", b"", true, true),
+    )
+    .unwrap_err();
     assert_eq!(e_del.message, "--delete is not allowed on this module");
-    assert!(check_policy(&cfg, "alice", &mk_hello(Direction::Pull, "backup", b"", true, true)).is_ok());
+    assert!(
+        check_policy(
+            &cfg,
+            "alice",
+            &mk_hello(Direction::Pull, "backup", b"", true, true)
+        )
+        .is_ok()
+    );
+
+    let mut append_only_cfg = cfg.clone();
+    append_only_cfg.modules[0].allow_delete = true;
+    append_only_cfg.modules[0].receive_policy.append_only = true;
+    assert_eq!(
+        check_policy(
+            &append_only_cfg,
+            "alice",
+            &mk_hello(Direction::Push, "backup", b"", true, true),
+        )
+        .unwrap_err()
+        .message,
+        "--delete is not allowed on an append-only module"
+    );
+
+    let mut delete_cap_cfg = cfg.clone();
+    delete_cap_cfg.modules[0].max_delete = Some(5);
+    let mut capped_hello = mk_hello(Direction::Push, "backup", b"", true, false);
+    capped_hello.options.max_delete = Some(10);
+    assert_eq!(
+        authorize(&delete_cap_cfg, "alice", &capped_hello)
+            .unwrap()
+            .max_delete,
+        Some(5)
+    );
+    assert_eq!(effective_max_delete(Some(2), Some(5)), Some(2));
+    assert_eq!(effective_max_delete(None, Some(5)), Some(5));
 
     // Symlink in remote path refused on pull & push
-    let e_sym = authorize(&cfg, "alice", &mk_hello(Direction::Pull, "backup", b"current/file.txt", false, false))
-        .err()
-        .unwrap();
+    let e_sym = authorize(
+        &cfg,
+        "alice",
+        &mk_hello(Direction::Pull, "backup", b"current/file.txt", false, false),
+    )
+    .err()
+    .unwrap();
     assert!(e_sym.message.contains("symbolic links are not followed"));
-    let e_sym_ts = authorize(&cfg, "alice", &mk_hello(Direction::Pull, "backup", b"current", true, false))
-        .err()
-        .unwrap();
+    let e_sym_ts = authorize(
+        &cfg,
+        "alice",
+        &mk_hello(Direction::Pull, "backup", b"current", true, false),
+    )
+    .err()
+    .unwrap();
     assert!(e_sym_ts.message.contains("symbolic links are not followed"));
     // Without trailing slash, pulling the link itself is allowed
-    assert!(authorize(&cfg, "alice", &mk_hello(Direction::Pull, "backup", b"current", false, false)).is_ok());
+    assert!(
+        authorize(
+            &cfg,
+            "alice",
+            &mk_hello(Direction::Pull, "backup", b"current", false, false)
+        )
+        .is_ok()
+    );
 
     // Invalid wire path ".." rejected by daemon
-    let e_dotdot = check_policy(&cfg, "alice", &mk_hello(Direction::Pull, "backup", b"a/../b", false, false)).unwrap_err();
+    let e_dotdot = check_policy(
+        &cfg,
+        "alice",
+        &mk_hello(Direction::Pull, "backup", b"a/../b", false, false),
+    )
+    .unwrap_err();
     assert_eq!(e_dotdot.code, AbortCode::Protocol);
 
     // Bad daemon configs rejected (covering all §13.2 validation rules)
     let bad_cases = [
         ("invalid toml {{{", "invalid toml"),
         (
-            &format!("[server]\nlisten=\"not_an_addr\"\nhost_key=\"{}\"\nauthorized_keys=\"{}\"\n", host_key.display(), auth_keys.display()),
+            &format!(
+                "[server]\nlisten=\"not_an_addr\"\nhost_key=\"{}\"\nauthorized_keys=\"{}\"\n",
+                host_key.display(),
+                auth_keys.display()
+            ),
             "bad listen",
         ),
         (
-            &format!("[server]\nhost_key=\"{}\"\nauthorized_keys=\"{}\"\nmin_identity=\"rsa\"\n", host_key.display(), auth_keys.display()),
+            &format!(
+                "[server]\nhost_key=\"{}\"\nauthorized_keys=\"{}\"\nmin_identity=\"rsa\"\n",
+                host_key.display(),
+                auth_keys.display()
+            ),
             "bad min_identity",
         ),
         (
-            &format!("[server]\nhost_key=\"{}\"\nauthorized_keys=\"{}\"\n[limits]\nmax_streams_per_session=0\n", host_key.display(), auth_keys.display()),
+            &format!(
+                "[server]\nhost_key=\"{}\"\nauthorized_keys=\"{}\"\n[limits]\nmax_streams_per_session=0\n",
+                host_key.display(),
+                auth_keys.display()
+            ),
             "zero streams",
         ),
         (
-            &format!("[server]\nhost_key=\"{}\"\nauthorized_keys=\"{}\"\n[limits]\nidle_timeout=\"1s\"\n", host_key.display(), auth_keys.display()),
+            &format!(
+                "[server]\nhost_key=\"{}\"\nauthorized_keys=\"{}\"\n[limits]\nidle_timeout=\"1s\"\n",
+                host_key.display(),
+                auth_keys.display()
+            ),
             "low idle timeout",
         ),
         (
-            &format!("[server]\nhost_key=\"{}\"\nauthorized_keys=\"{}\"\n[[module]]\nname=\".bad\"\npath=\"{}\"\nallow=[\"alice\"]\n", host_key.display(), auth_keys.display(), mod_rw.display()),
+            &format!(
+                "[server]\nhost_key=\"{}\"\nauthorized_keys=\"{}\"\n[[module]]\nname=\".bad\"\npath=\"{}\"\nallow=[\"alice\"]\n",
+                host_key.display(),
+                auth_keys.display(),
+                mod_rw.display()
+            ),
             "bad module name",
         ),
         (
-            &format!("[server]\nhost_key=\"{}\"\nauthorized_keys=\"{}\"\n[[module]]\nname=\"dup\"\npath=\"{}\"\nallow=[\"alice\"]\n[[module]]\nname=\"dup\"\npath=\"{}\"\nallow=[\"alice\"]\n", host_key.display(), auth_keys.display(), mod_rw.display(), mod_ro.display()),
+            &format!(
+                "[server]\nhost_key=\"{}\"\nauthorized_keys=\"{}\"\n[[module]]\nname=\"dup\"\npath=\"{}\"\nallow=[\"alice\"]\n[[module]]\nname=\"dup\"\npath=\"{}\"\nallow=[\"alice\"]\n",
+                host_key.display(),
+                auth_keys.display(),
+                mod_rw.display(),
+                mod_ro.display()
+            ),
             "dup module name",
         ),
         (
-            &format!("[server]\nhost_key=\"{}\"\nauthorized_keys=\"{}\"\n[[module]]\nname=\"rel\"\npath=\"relative/path\"\nallow=[\"alice\"]\n", host_key.display(), auth_keys.display()),
+            &format!(
+                "[server]\nhost_key=\"{}\"\nauthorized_keys=\"{}\"\n[[module]]\nname=\"rel\"\npath=\"relative/path\"\nallow=[\"alice\"]\n",
+                host_key.display(),
+                auth_keys.display()
+            ),
             "relative module path",
         ),
         (
-            &format!("[server]\nhost_key=\"{}\"\nauthorized_keys=\"{}\"\n[[module]]\nname=\"emptyallow\"\npath=\"{}\"\nallow=[]\n", host_key.display(), auth_keys.display(), mod_rw.display()),
+            &format!(
+                "[server]\nhost_key=\"{}\"\nauthorized_keys=\"{}\"\n[[module]]\nname=\"emptyallow\"\npath=\"{}\"\nallow=[]\n",
+                host_key.display(),
+                auth_keys.display(),
+                mod_rw.display()
+            ),
             "empty allow list",
         ),
         (
-            &format!("[server]\nhost_key=\"{}\"\nauthorized_keys=\"{}\"\n[[module]]\nname=\"notdir\"\npath=\"{}\"\nallow=[\"alice\"]\n", host_key.display(), auth_keys.display(), host_key.display()),
+            &format!(
+                "[server]\nhost_key=\"{}\"\nauthorized_keys=\"{}\"\n[[module]]\nname=\"notdir\"\npath=\"{}\"\nallow=[\"alice\"]\n",
+                host_key.display(),
+                auth_keys.display(),
+                host_key.display()
+            ),
             "path is file not dir",
+        ),
+        (
+            &format!(
+                "[server]\nhost_key=\"{}\"\nauthorized_keys=\"{}\"\n[limits]\nmax_bw_total=\"10M\"\n",
+                host_key.display(),
+                auth_keys.display()
+            ),
+            "unimplemented total bandwidth limit",
+        ),
+        (
+            &format!(
+                "[server]\nhost_key=\"{}\"\nauthorized_keys=\"{}\"\nunknown_option=true\n",
+                host_key.display(),
+                auth_keys.display()
+            ),
+            "unknown daemon config field",
         ),
     ];
     let bad_cfg = tmp.path().join("bad.toml");
     for (toml_str, label) in bad_cases {
         fs::write(&bad_cfg, toml_str).unwrap();
+        fs::set_permissions(&bad_cfg, fs::Permissions::from_mode(0o600)).unwrap();
         let err = load_and_validate_daemon_config(&bad_cfg, None, None).unwrap_err();
         assert_eq!(err.code, EXIT_DAEMON_CONFIG, "case {label}: {err}");
     }
+
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o664)).unwrap();
+    assert!(load_and_validate_daemon_config(&cfg_path, None, None).is_err());
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let wildcard_cfg_path = tmp.path().join("wildcard.toml");
+    fs::write(
+        &wildcard_cfg_path,
+        format!(
+            "[server]\nhost_key=\"{}\"\nauthorized_keys=\"{}\"\n[[module]]\nname=\"wild\"\npath=\"{}\"\nallow=[\"*\"]\n",
+            host_key.display(),
+            auth_keys.display(),
+            mod_rw.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wildcard_cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let (wildcard_cfg, _, _) =
+        load_and_validate_daemon_config(&wildcard_cfg_path, None, None).unwrap();
+    assert!(wildcard_cfg.warnings.iter().any(|warning| {
+        warning.contains("wildcard access includes keys") && warning.contains("alice")
+    }));
+    assert_eq!(wildcard_cfg.min_identity, MinIdentity::MlDsa65);
+    assert!(!wildcard_cfg.modules[0].allow_delete);
 
     // Push path validation edge cases (with and without mkpath, symlink blocking, missing parent)
     let mut push_mk = mk_hello(Direction::Push, "backup", b"newdir/sub", true, false);
@@ -638,16 +897,37 @@ allow = ["alice"]
 
     let mut push_sym_mk = mk_hello(Direction::Push, "backup", b"current/newsub", true, false);
     push_sym_mk.options.mkpath = true;
-    assert!(authorize(&cfg, "alice", &push_sym_mk).err().unwrap().message.contains("symbolic links are not followed"));
+    assert!(
+        authorize(&cfg, "alice", &push_sym_mk)
+            .err()
+            .unwrap()
+            .message
+            .contains("symbolic links are not followed")
+    );
 
     let push_sym_ts = mk_hello(Direction::Push, "backup", b"current", true, false);
-    assert!(authorize(&cfg, "alice", &push_sym_ts).err().unwrap().message.contains("symbolic links are not followed"));
+    assert!(
+        authorize(&cfg, "alice", &push_sym_ts)
+            .err()
+            .unwrap()
+            .message
+            .contains("symbolic links are not followed")
+    );
 
     let push_file_ts = mk_hello(Direction::Push, "backup", b"real/file.txt", true, false);
-    assert!(authorize(&cfg, "alice", &push_file_ts).err().unwrap().message.contains("not a directory"));
+    assert!(
+        authorize(&cfg, "alice", &push_file_ts)
+            .err()
+            .unwrap()
+            .message
+            .contains("not a directory")
+    );
 
     let pull_missing = mk_hello(Direction::Pull, "backup", b"does_not_exist", false, false);
-    assert_eq!(authorize(&cfg, "alice", &pull_missing).err().unwrap().code, AbortCode::NotFound);
+    assert_eq!(
+        authorize(&cfg, "alice", &pull_missing).err().unwrap().code,
+        AbortCode::NotFound
+    );
 
     // BarWriter write & drop both with and without MultiProgress
     use std::io::Write;
@@ -661,8 +941,8 @@ allow = ["alice"]
 
 #[test]
 fn counters_merge_remote_progress_push_and_pull() {
-    use std::sync::atomic::Ordering;
     use srsync_engine::Counters;
+    use std::sync::atomic::Ordering;
 
     // Push: local is sender (scan counters), remote is receiver (transfer/up-to-date/active).
     let push_c = Counters::new();
@@ -749,7 +1029,12 @@ fn counters_merge_remote_progress_push_and_pull() {
     assert_eq!(sp.active[0].path, b"pull.bin");
 
     // tick_final emits without panicking across modes.
-    for mode in [ProgressMode::Bar, ProgressMode::Plain, ProgressMode::Json, ProgressMode::Off] {
+    for mode in [
+        ProgressMode::Bar,
+        ProgressMode::Plain,
+        ProgressMode::Json,
+        ProgressMode::Off,
+    ] {
         let mut r = ProgressReporter::new(mode);
         r.tick_final(&push_c);
         r.finish();
@@ -757,7 +1042,7 @@ fn counters_merge_remote_progress_push_and_pull() {
 }
 
 #[test]
-fn daemon_wildcard_allow_matches_any_authorized_key_without_warning() {
+fn daemon_wildcard_allow_matches_and_reports_authorized_keys() {
     let tmp = tempfile::tempdir().unwrap();
     let host_key = tmp.path().join("host.key");
     let ak_path = tmp.path().join("authorized_keys");
@@ -780,10 +1065,13 @@ fn daemon_wildcard_allow_matches_any_authorized_key_without_warning() {
         ),
     )
     .unwrap();
+    std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
 
     let (cfg, _id, _ak) =
         srsync_cli::daemon::config::load_and_validate_daemon_config(&cfg_path, None, None).unwrap();
-    assert!(cfg.warnings.is_empty(), "wildcard '*' must not warn: {:?}", cfg.warnings);
+    assert!(cfg.warnings.iter().any(|warning| {
+        warning.contains("wildcard access includes keys") && warning.contains("bob")
+    }));
     let mods = srsync_cli::daemon::authorize::visible_modules(&cfg, "bob");
     assert_eq!(mods.len(), 1);
     assert_eq!(mods[0].name, "pub");

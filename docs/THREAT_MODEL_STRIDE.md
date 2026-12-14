@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | **System** | `srsync` (single binary: client, daemon `srsync serve`, key manager) |
-| **Version analysed** | 1.0.0, commit `73d6314` plus the working-tree changes to `srsync-net/src/trust.rs` and `srsync-cli/src/daemon/*` (wildcard `allow`, `authorized_keys` permission preservation, systemd reload fixes) |
+| **Version analyzed** | 1.0.0, commit `73d6314` plus the working-tree changes to `srsync-net/src/trust.rs` and `srsync-cli/src/daemon/*` (wildcard `allow`, `authorized_keys` permission preservation, systemd reload fixes) |
 | **Date** | 2026-12-14 |
 | **Method** | STRIDE per element over a data-flow diagram, followed by a code review of every control claimed in `docs/ARCHITECTURE.md` §5, §7.7, §9.2 and §13 |
 | **Companion documents** | `docs/ARCHITECTURE.md` (design; §5.1 contains the original, short threat table), `README.md` (operation) |
@@ -47,7 +47,7 @@ the claim can be re-verified after changes. Every **gap** is something the code 
 * Key management commands: `keygen`, `key show|scan|trust|forget|authorize`.
 * On-disk state: identities, `known_hosts`, `authorized_keys`, `srsyncd.toml`, logs, temp and
   partial files.
-* Deployment artefacts: `contrib/systemd/srsync.service`, `contrib/launchd/com.vigilans.srsync.plist`,
+* Deployment artifacts: `contrib/systemd/srsync.service`, `contrib/launchd/com.vigilans.srsync.plist`,
   `scripts/release_srsync.sh`, `scripts/updateservice.sh`.
 * The build and dependency supply chain (`Cargo.lock`, crates.io dependencies).
 
@@ -88,7 +88,7 @@ the claim can be re-verified after changes. Every **gap** is something the code 
 | DS6 | `authorized_keys` | Data store | `/etc/srsync/authorized_keys`: algorithm, fingerprint, name. |
 | DS7 | Daemon config | Data store | `/etc/srsync/srsyncd.toml`: listen address, limits, `[[module]]` table. |
 | DS8 | Module trees | Data store | Directories exported as modules (for example `/srv/backup`). |
-| DS9 | Logs | Data store | journald (daemon), `--log-file`, flight recorder `$TMPDIR/srsync-debug-<pid>.log`. |
+| DS9 | Logs | Data store | journald (daemon), `--log-file`, flight recorder under `$XDG_STATE_HOME/srsync` or the platform log directory. |
 | DS10 | Temp / partial files | Data store | `.<name>.srsync-tmp`, `.srsync-partial` siblings in destination directories. |
 
 ### 2.2 Data flows
@@ -96,20 +96,20 @@ the claim can be re-verified after changes. Every **gap** is something the code 
 | ID | From → To | Content | Protection |
 |---|---|---|---|
 | DF1 | P1 ⇄ P2 (UDP 8730) | QUIC: control, list, transfer and event streams | TLS 1.3, `X25519MLKEM768`, mutual pinned authentication |
-| DF2 | P2 ⇄ DS8 | File reads/writes on behalf of an authorised key | `SafeRoot` fd-relative, no-follow resolution |
+| DF2 | P2 ⇄ DS8 | File reads/writes on behalf of an authorized key | `SafeRoot` fd-relative, no-follow resolution |
 | DF3 | P1 ⇄ DS4 | Local reads/writes | fd-relative, `O_NOFOLLOW`, temp files `O_EXCL` `0600` |
 | DF4 | EE2 → DS5/DS6/DS7 | Configuration and trust changes | Filesystem permissions; `authorized_keys` mode check |
 | DF5 | P4 ⇄ P2 | `READY`/`RELOADING`/`STOPPING`, `SIGHUP`, `SIGTERM` | Unix signals; `NOTIFY_SOCKET` |
 | DF6 | P1 → DS1/DS2 | Key generation, TOFU acceptance | `0600` key creation; atomic rewrite |
 | DF7 | P1/P2 → DS9 | Diagnostics | Filesystem permissions (see I-07) |
-| DF8 | EE7 → P1/P2 | Binary, dependencies | `Cargo.lock`, SHA-256 checksum of the tarball |
+| DF8 | EE7 → P1/P2 | Binary, dependencies | `Cargo.lock`, signed tarball/checksum, dependency gate |
 
 ### 2.3 Trust boundaries
 
 | ID | Boundary | What crosses it |
 |---|---|---|
 | TB1 | Network ↔ host | Every UDP datagram on port 8730 (DF1). Anything before the handshake completes is **unauthenticated**. |
-| TB2 | Authenticated peer ↔ local engine | Every frame after the handshake. An authorised key is **authenticated, not trusted**: every value is hostile until validated. This applies to both sides: a daemon is a hostile peer for a pulling client. |
+| TB2 | Authenticated peer ↔ local engine | Every frame after the handshake. An authorized key is **authenticated, not trusted**: every value is hostile until validated. This applies to both sides: a daemon is a hostile peer for a pulling client. |
 | TB3 | Module root ↔ rest of the server filesystem | Every client-supplied path (DF2). Enforced by `SafeRoot`. |
 | TB4 | `srsync` service account ↔ other server accounts | Files written into modules, the host key, logs. |
 | TB5 | Client operator ↔ other client accounts | Shared `/tmp`, shared destination directories. |
@@ -125,7 +125,7 @@ flowchart LR
     DS1[(DS1 identity.key)]
     DS2[(DS2 known_hosts)]
     DS4[(DS4 local tree)]
-    DS9c[(DS9 logs / flight recorder in /tmp)]
+    DS9c[(DS9 logs / flight recorder in user state directory)]
   end
 
   subgraph Net["Network (TB1)"]
@@ -181,7 +181,7 @@ flowchart LR
 | AS7 | Server accounts and privileges | Integrity of the host (no privilege gain via synced files) | TB4 |
 | AS8 | Service availability and bandwidth | Availability | P2, network |
 | AS9 | Audit trail | Integrity, availability (attribution) | DS9 |
-| AS10 | Release artefacts | Integrity, authenticity | DF8 |
+| AS10 | Release artifacts | Integrity, authenticity | DF8 |
 
 ---
 
@@ -263,13 +263,13 @@ Format for every entry:
   * The PEM text is held in `Zeroizing<String>`.
   * Revocation: remove the line from `authorized_keys` and `SIGHUP`. `recheck_sessions` aborts
     running sessions of the removed key (`daemon/server.rs`).
+  * Optional `expires=YYYY-MM-DD` dates reject expired keys during authentication; `srsync key
+    revoke NAME` atomically removes a key while preserving ownership and safe permissions.
 * **Gaps:**
   * No passphrase, OS keychain, agent or hardware-token support. A file copy is a full compromise.
   * The DER copy (`Identity::key`) and rustls' internal copies are not zeroized.
-  * Keys have no expiry, so there is no rotation pressure.
-  * `Identity::load_file` checks the mode with `fs::metadata` (follows symlinks) and then reads.
-    This is a small TOCTOU window, relevant only if an attacker can already write to the key's
-    directory.
+  * Expiration is checked at authentication time; currently running sessions are not terminated
+    automatically when a key's expiry date passes.
 * **Risk:** M × H → **High** for laptops and CI runners that hold write-capable keys; Medium elsewhere.
 * **Recommendation:** REC-12, REC-15.
 
@@ -291,6 +291,8 @@ Format for every entry:
 * **In place:**
   * The TOFU prompt shows algorithm and fingerprint, and only appears when **both** stdin and stderr
     are terminals.
+  * The fingerprint is grouped for comparison, and the prompt gives an out-of-band `srsync key scan`
+    command.
   * Non-interactive runs fail closed with instructions to run `srsync key trust`.
   * No application data (Hello, paths, file lists) is sent before consent.
   * `srsync key scan` and `key trust` support out-of-band verification. README §13 tells users
@@ -310,10 +312,11 @@ Format for every entry:
 * **Threat:** a future adversary forges Ed25519 signatures to impersonate a client or server.
 * **In place:** ML-DSA-65 is the default identity. The daemon can refuse Ed25519 clients with
   `min_identity = "ml-dsa-65"` (`daemon/config.rs`, `MinIdentity::allows`).
-* **Gaps:** the default is `min_identity = "any"`. Clients have no equivalent "refuse Ed25519
-  servers" switch beyond pinning an ML-DSA fingerprint.
-* **Risk:** L × H → **Medium** (long-term).
-* **Recommendation:** REC-14.
+* **Gaps:** existing config files can explicitly retain `min_identity = "any"`; the daemon does
+  not silently rewrite operator policy.
+* **Risk:** L × H → **Medium** for deployments that intentionally allow Ed25519.
+* **Recommendation:** REC-14 implemented; clients also support `--require-pq-host` and the
+  `defaults.require_pq_host` setting.
 
 #### S-06 Spoofed source addresses and reflection
 
@@ -321,9 +324,10 @@ Format for every entry:
   or to make it spend handshake CPU for victims.
 * **In place:** every unvalidated address receives a stateless QUIC Retry before any TLS work
   (`run_daemon_loop`: `if !inc.remote_address_validated() { inc.retry() }`). QUIC's 3×
-  anti-amplification limit applies.
-* **Gaps:** README §8 documents `require_address_validation = true` as a setting. The parser
-  ignores it and Retry is always on. That is safe, but misleading (T-07).
+  anti-amplification limit applies. The daemon also applies a
+  bounded per-IP token bucket plus a handshake semaphore after address validation.
+* **Gaps:** rate limits are process-local and have not yet been load-tested against distributed
+  source networks.
 * **Risk:** L × L → **Low**.
 
 #### S-07 Key-name and ACL confusion
@@ -332,11 +336,10 @@ Format for every entry:
   names, not fingerprints.
 * **In place:** names match `[A-Za-z0-9._@+-]{1,64}`. Duplicate names and fingerprints in
   `authorized_keys` are rejected. `srsync serve --check` warns about `allow` entries not present
-  in `authorized_keys`.
-* **Gaps:** `allow = ["*"]` grants every key that is in `authorized_keys`, now and in the future.
-  Authorizing a new key for module A silently grants it every wildcard module. `--check` does not
-  flag wildcard modules.
-* **Risk:** M × M → **Medium**.
+  in `authorized_keys`; wildcard modules list all resolved key names in startup and check warnings.
+* **Gaps:** `allow = ["*"]` still grants every key in `authorized_keys`, including future keys;
+  an operator can overlook the warning and intentionally or accidentally retain broad access.
+* **Risk:** M × L → **Low** with visible warnings; the broad ACL remains a conscious risk.
 * **Recommendation:** REC-09.
 
 #### S-08 Spoofing service-manager signals or notifications
@@ -374,17 +377,17 @@ Format for every entry:
   * Wire paths are split strictly by `split_relative`: `""`, `.`, `..`, NUL and empty components
     are errors, and depth is at most 1,024 (`srsync-proto/src/limits.rs`).
   * Every list entry name passes `validate_name` on the receiver (`receiver.rs › validate_listing`).
-  * `SafeRoot` resolves one component at a time with fd-relative `openat` and `O_NOFOLLOW`. A
-    symlink anywhere in a client-supplied path is refused, even if its target is inside the module
-    (`srsync-fs/src/safe_root.rs`).
+  * `SafeRoot` uses Linux `openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS|RESOLVE_NO_MAGICLINKS)` when
+    available, falling back only for unavailable/blocked syscall errors; it then resolves each
+    component fd-relative with `O_NOFOLLOW` on Linux and macOS (`srsync-fs/src/safe_root.rs`).
   * The module root cannot be deleted, replaced, re-moded or re-owned (`protect_root`).
   * Hard links are created only between entries of the same transfer, and therefore inside the
     destination.
   * Covered by e2e tests: symlink confinement, root protection, read-only and no-delete modules.
-* **Gaps:** on Linux, `openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)` would give kernel-enforced
-  confinement as defense in depth. The current userspace walk is correct but stands alone.
+* **Gaps:** macOS uses the fd-relative component walk; Linux falls back to it when `openat2` is
+  unavailable, blocked, or rejects the syscall ABI.
 * **Risk:** L × H → **Medium** (impact-driven).
-* **Recommendation:** REC-17 (optional hardening).
+* **Recommendation:** REC-17 implemented; Linux's kernel-assisted path has a tested fallback.
 
 #### T-04 Destructive or malicious writes by an authorized client
 
@@ -397,14 +400,13 @@ Format for every entry:
     and never on the module root.
   * Files are installed atomically by temp file and rename, with a BLAKE3 check.
 * **Gaps:**
-  * `allow_delete` defaults to **`true`**.
-  * `--max-delete` is a **client** option copied into the session options. The daemon cannot
-    impose a ceiling.
-  * Overwriting needs no `--delete` at all: any writable module can have every file replaced with
-    garbage.
-  * There is no versioning, backup directory or append-only mode.
+  * A writable module still permits overwrites unless `append_only = true`; it is not a versioned
+    backup system.
+  * There is no `backup_dir` or built-in versioning; administrators still need filesystem
+    snapshots, quotas or an external backup policy.
 * **Risk:** M × H → **High** for backup-style modules.
-* **Recommendation:** REC-05, REC-06.
+* **Recommendation:** REC-05 implemented; REC-06 partially implemented (`append_only`,
+  `max_delete`, `max_file_size`, and `max_partial_age` exist; `backup_dir` is deferred).
 
 #### T-05 Malicious daemon tampering with a pulling client
 
@@ -419,11 +421,12 @@ Format for every entry:
 * **Gaps:**
   * With `--delete`, the server decides what disappears from the destination (by design, but
     worth stating).
-  * Symlinks with arbitrary targets, such as `/etc/shadow` or `../../..`, are created as sent.
-    There is no `--safe-links` / `--munge-links` equivalent.
-  * With `-a` the server also decides mode bits, including setuid, and xattrs (E-07).
+  * `--safe-links` only rejects absolute or escaping links; it does not munge links or protect
+    other local software from links that are safe relative to the transfer root.
+  * An operator may explicitly allow privileged mode bits or broader xattr namespaces in a
+    module/client policy.
 * **Risk:** L × M → **Low** with pinned hosts; Medium after a first-contact MITM.
-* **Recommendation:** REC-01, REC-10.
+* **Recommendation:** REC-01 and REC-10 implemented with receiver defaults and opt-in exceptions.
 
 #### T-06 Local races during a sync (TOCTOU)
 
@@ -445,53 +448,37 @@ Format for every entry:
     (`srsync-net/src/trust.rs`).
   * A failed `SIGHUP` reload keeps the previous configuration.
 * **Gaps:**
-  * `srsyncd.toml` has **no** permission or owner check.
-  * `authorized_keys` is checked for mode but not owner: a file owned by an unprivileged account
-    with mode `0644` is accepted.
-  * `server.check_key_permissions = false` disables the `authorized_keys` check entirely.
-  * The client's `known_hosts` (`KnownHosts::load_file`) has no permission check.
-  * The config structs do not use `#[serde(deny_unknown_fields)]`, so unknown keys are
-    **silently ignored**. A typo such as `allow_delte = false` leaves deletion enabled (fail-open,
-    because `allow_delete` defaults to `true`).
-  * README §8 documents `require_address_validation` and `max_connections`. Neither exists in the
-    parser (the real limit is `[limits] max_sessions`), so an administrator who sets
-    `max_connections = 4` gets 64.
+  * `server.check_key_permissions = false` remains an explicit escape hatch that disables the
+    `authorized_keys` mode and owner checks.
+  * The config check follows a symlink to its target; administrators should keep the config path
+    and all parent directories administrator-controlled.
 * **Risk:** M × M → **Medium**.
-* **Recommendation:** REC-07, REC-08.
+* **Recommendation:** REC-07 implemented; REC-08 implemented except the intentionally deferred
+  shared `max_bw_total` bucket (the unsupported key is rejected).
 
 #### T-08 Symlink clobbering through diagnostic files
 
-* **Threat:** on a shared client host, EE4 pre-creates `/tmp/srsync-debug-<pid>.log` as a symlink
-  to a file the victim owns. When the victim's srsync fails, the flight recorder truncates and
-  overwrites the target.
-* **In place:** nothing specific. The daemon is shielded by `PrivateTmp=yes`.
-* **Gaps:**
-  * `FlightRecorder::flush_to_temp_file` uses `File::create` on a predictable name
-    (`std::env::temp_dir()` + PID): it follows symlinks, truncates, has no `O_EXCL`, and takes its
-    mode from the umask.
-  * `--log-file` uses `OpenOptions::create(true).append(true)`, which follows symlinks. The path
-    is user-chosen, so that one is lower risk.
+* **Threat:** on a shared client host, EE4 races diagnostic-file creation or supplies a symlink as
+  the explicit `--log-file` target.
+* **In place:** flight-recorder logs use a random name, `O_EXCL|O_NOFOLLOW`, mode `0600`, and a
+  user-owned state/log directory. Explicit log files use `O_NOFOLLOW`, nonblocking regular-file
+  checks, and mode `0600`.
+* **Gaps:** parent directories above the final state directory are trusted from the user's
+  configuration/environment.
 * **Risk:** M × M → **Medium** on multi-user machines; Low on single-user machines.
-* **Recommendation:** REC-03.
+* **Recommendation:** REC-03 implemented.
 
 #### T-09 Tampered binaries and dependencies
 
 * **Threat:** an attacker substitutes the release tarball, compromises a dependency, or tampers
   with the install path.
-* **In place:**
-  * `Cargo.lock` is committed and release builds use `--locked`.
-  * Clippy runs with `-D warnings`; `unsafe_code` is denied outside `srsync-fs`.
-  * A SHA-256 checksum is published next to the tarball.
-* **Gaps:**
-  * The checksum is not signed, so it gives integrity against corruption, not authenticity. It is
-    useless if the download channel is compromised.
-  * There are no signed git tags.
-  * There is no `cargo audit` / `cargo deny` gate.
-  * `cargo auditable` (SBOM) is commented out, and a bare `cargo-auditable` command on line 17 of
-    `scripts/release_srsync.sh` fails if the tool is not installed.
-  * macOS signing and notarization are not automated.
+* **In place:** the release script runs `cargo deny`, `cargo audit`, clippy, tests, coverage and
+  `cargo auditable`; it signs archives/checksums with minisign or GPG, and supports optional
+  macOS code signing/notarization and opt-in signed local tags.
+* **Gaps:** the project does not publish or independently distribute the signing public key, and
+  signed tags are opt-in. The release script is not executed in CI by this change.
 * **Risk:** L × H → **Medium**.
-* **Recommendation:** REC-11.
+* **Recommendation:** REC-11 partially implemented; publication and CI enforcement remain open.
 
 #### T-10 Delta-reconstruction confusion
 
@@ -508,16 +495,14 @@ Format for every entry:
 #### R-01 A client denies having pushed, overwritten or deleted data
 
 * **Threat:** after damage to a module, nobody can tell which key did it, when, or from where.
-* **In place:** each session is tied to a cryptographically authenticated key name and
-  fingerprint (`RunningSession`). journald records daemon start (with host fingerprint), reloads,
-  signals and peer-identity errors.
-* **Gaps:**
-  * There is **no per-session audit record** at the default log level: no entry for session start
-    or end with key name, fingerprint, remote address, module, direction, paths, bytes, files
-    changed, files deleted and outcome.
-  * Unauthorised connection attempts (alert 49) are not logged on the daemon side.
-* **Risk:** H × M → **High** for any multi-user or Internet-exposed deployment.
-* **Recommendation:** REC-04.
+* **In place:** session start/end, key name, session ID, module, direction, module-list requests,
+  authorization rejections and rate-limited handshake failures are logged under
+  `srsync::audit`.
+* **Gaps:** session records do not yet include remote address, requested paths, final transfer
+  outcome, or aggregate files/bytes; rejected handshake logs are deliberately rate-limited and
+  generic.
+* **Risk:** M × M → **Medium**; without paths and outcomes the record is not a full forensic trail.
+* **Recommendation:** REC-04 partially implemented.
 
 #### R-02 Shared keys defeat attribution
 
@@ -586,23 +571,19 @@ Format for every entry:
 * **In place:** the PEM text is zeroized on drop. `Debug` for `Identity` prints only the
   fingerprint.
 * **Gaps:**
-  * DER key copies remain in memory.
-  * No `mlock`.
-  * The systemd unit does not set `LimitCORE=0`, so a crash may write the host key into a core
-    file (systemd-coredump).
-  * The host key is readable by the service account, so any compromise of that account
-    (see E-01) exposes it.
+  * DER key copies remain in memory and are not `mlock`ed.
+  * Encrypted PKCS#8 and OS keychain storage are not implemented.
+  * The host key is readable by the service account, so compromise of that account exposes it.
 * **Risk:** L × H → **Medium**.
 * **Recommendation:** REC-02, REC-12.
 
 #### I-07 Logs leak paths, names and addresses
 
 * **Threat:** EE4 reads another user's srsync diagnostics.
-* **In place:** daemon logs go to journald.
-* **Gaps:**
-  * The flight recorder and `--log-file` are created with umask-derived modes. That is
-    `0644`/`0664` on Ubuntu, readable by other local users, in a shared `/tmp`.
-  * `-vvv` and `--debug` include full paths, fingerprints and remote addresses.
+* **In place:** daemon logs go to journald; flight-recorder and explicit log files use mode `0600`,
+  random/exclusive or no-follow creation, and a user-owned log directory.
+* **Gaps:** `-vvv` and `--debug` can include full paths, fingerprints and remote addresses; users
+  must still protect diagnostic output and any copies they share.
 * **Risk:** M × L → **Low** (Medium where filenames are sensitive).
 * **Recommendation:** REC-03.
 
@@ -615,8 +596,9 @@ Format for every entry:
 #### I-09 Key names in `authorized_keys`
 
 * **Threat:** local users read `user@host` labels and fingerprints.
-* **In place:** README recommends `root:srsync 0640`. `atomic_write` preserves an existing mode.
-* **Gaps:** a newly created file gets `0644`.
+* **In place:** README recommends `root:srsync 0640`; `atomic_write` preserves owner and safe mode,
+  and new files are not group/other-writable.
+* **Gaps:** names and public fingerprints remain readable to local users when the file mode allows.
 * **Risk:** L × L → **Low**.
 
 #### I-10 Error-message detail
@@ -631,25 +613,23 @@ Format for every entry:
 
 * **Threat:** EE3 with real (validated) addresses opens many handshakes. Each costs the daemon an
   ML-DSA-65 signature, an ML-KEM encapsulation and certificate parsing.
-* **In place:** Retry stops spoofed sources (S-06), and quinn's internal incoming-connection limits
-  apply.
-* **Gaps:**
-  * The accept loop spawns a task per incoming connection with no concurrency cap and no per-IP
-    rate limit (`run_daemon_loop`).
-  * `max_sessions` is checked only after `Hello`, which is post-authentication (D-02).
-* **Risk:** M × M → **Medium** when exposed to the Internet; Low on a LAN.
-* **Recommendation:** REC-13.
+* **In place:** QUIC Retry, a semaphore before `inc.await`, and a token bucket per validated source
+  IP limit handshake work; rejected attempts are rate-limited in audit logs.
+* **Gaps:** distributed source IPs can still consume the configured aggregate handshake capacity;
+  production values need deployment-specific load testing.
+* **Risk:** M × M → **Medium** when exposed to the Internet; reduced on a LAN.
+* **Recommendation:** REC-13 implemented; load testing remains open.
 
 #### D-02 Authenticated connections that bypass session limits
 
 * **Threat:** a holder of an authorized key opens many connections that never send `Hello`, or that
   only send `ListModules`.
-* **In place:** `HELLO_DEADLINE` = 120 s, `idle_timeout` (default 60 s), and
-  `max_sessions`/`max_sessions_per_key` counted at `Hello`.
-* **Gaps:** connections before `Hello` and `ListModules` connections are **not counted** against
-  any limit. 120 s is generous.
-* **Risk:** M × M → **Medium**.
-* **Recommendation:** REC-13.
+* **In place:** 15-second hello deadline; authenticated connections count against global and
+  per-key session limits immediately, including `ListModules`.
+* **Gaps:** the semaphore and counts are process-local; there is no shared quota across multiple
+  daemon processes.
+* **Risk:** L × M → **Low** for a single daemon process.
+* **Recommendation:** REC-13 implemented.
 
 #### D-03 Resource exhaustion through hostile protocol values
 
@@ -659,18 +639,20 @@ Format for every entry:
     chunk, filter and pull-path limits.
   * Queues between threads and streams are bounded (`bridge.rs`: `PUMP_QUEUE`).
   * Streams per session are capped (`max_streams_per_session` + 4).
-* **Gaps:** zstd decoders use `Decoder::new` with the library's default window limit (up to
-  128 MiB per stream). A hostile peer can make each of up to 32 streams per session, times 64
-  sessions, allocate large windows.
-* **Risk:** L × M → **Low**.
-* **Recommendation:** REC-13 (set `window_log_max`).
+* **In place:** every network zstd decoder sets `window_log_max(24)`; stream, frame, listing and
+  queue counts are bounded.
+* **Gaps:** property tests are not a substitute for sustained fuzzing or adversarial load tests.
+* **Risk:** L × L → **Low**.
+* **Recommendation:** REC-13 implemented; REC-18 remains partial.
 
 #### D-04 Disk exhaustion
 
 * **Threat:** an authorized client fills the module filesystem, or leaves `.srsync-partial` files
   behind.
-* **In place:** none in srsync (`--max-size` is a client option).
-* **Gaps:** no per-module quota, no daemon-side maximum file size, no partial-file expiry.
+* **In place:** modules can cap incoming file size and expire partial files older than
+  `max_partial_age`.
+* **Gaps:** no project-enforced filesystem quota; a module can still fill its underlying volume
+  with many permitted files. `backup_dir` is not implemented.
 * **Risk:** M × M → **Medium**.
 * **Recommendation:** REC-06.
 
@@ -678,7 +660,7 @@ Format for every entry:
 
 * **In place:** the effective rate is the minimum of `limits.max_bw_per_session`, module `max_bw`
   and the client `--bwlimit` (`authorize.rs`).
-* **Gaps:** `limits.max_bw_total` is parsed but **never enforced**.
+* **Gaps:** cross-session `limits.max_bw_total` is explicitly rejected; there is no shared bucket.
 * **Risk:** M × L → **Low**.
 * **Recommendation:** REC-08.
 
@@ -702,25 +684,14 @@ Format for every entry:
 
 #### E-01 Setuid and setgid files planted through a push
 
-* **Threat:** an authorized client pushes an executable with mode `04755` (or `02755`). With
-  `-a`/`-p` the daemon applies the full mode from the wire: `fchmod(file, job.entry.mode)` at
-  install and in `check_and_apply_meta_only` (`srsync-engine/src/receiver.rs`). Only
-  `--no-perms` masks to `0o777`.
-  * **Default deployment (`User=srsync`):** the file is owned by `srsync` and is setuid. Any local
-    user who can execute files in the module (EE5) runs code as `srsync`. From there they can read
-    `/etc/srsync/host.key` (AS4), read every module, and write every writable module.
-  * **Root deployment** (README §8 documents removing `User=` "to preserve owners", with
-    `CAP_FSETID`/`CAP_CHOWN`): combined with E-03 the client creates **setuid-root** binaries.
-    That is full root compromise for anyone who can execute them.
-* **In place:**
-  * `NoNewPrivileges=yes` covers the daemon itself only, not other users executing the files.
-  * `ProtectSystem=strict` and `ReadWritePaths` limit where files can be written.
-* **Gaps:**
-  * No masking of `S_ISUID`/`S_ISGID` on the daemon side.
-  * The unit lacks `RestrictSUIDSGID=yes`.
-  * No guidance to mount module filesystems `nosuid,nodev`.
-* **Risk:** M × H → **High** (Critical when the daemon runs as root).
-* **Recommendation:** REC-01, REC-02.
+* **Threat:** an authorized client sends mode `04755` or `02755` on a pushed executable.
+* **In place:** receiver policy strips `0o6000` by default; `allow_suid` is an explicit module
+  exception. The shipped systemd unit has `RestrictSUIDSGID=yes`, an empty capability set, and the
+  README recommends `nosuid,nodev` mounts and a dedicated account.
+* **Gaps:** administrators can deliberately enable `allow_suid`; launchd has no equivalent
+  sandbox profile.
+* **Risk:** L × M → **Low by default**; **Medium** when explicitly enabled.
+* **Recommendation:** REC-01 and REC-02 implemented.
 
 #### E-02 Privileged extended attributes
 
@@ -730,18 +701,23 @@ Format for every entry:
   * As root or with capabilities: `security.capability` grants file capabilities (for example
     `cap_setuid+ep`), `trusted.*` writes trusted metadata, and `system.posix_acl_access` widens
     ACLs.
-* **Gaps:** no namespace allowlist.
-* **Risk:** L × H → **Medium** (High when run as root).
-* **Recommendation:** REC-01.
+* **In place:** receiver xattrs are allowlisted to `user.*` by default and filtered per daemon
+  module or client policy before application.
+* **Gaps:** an administrator can opt in to additional namespaces; macOS represents its xattrs as
+  a single user namespace.
+* **Risk:** L × M → **Low by default**.
+* **Recommendation:** REC-01 implemented.
 
 #### E-03 Arbitrary ownership
 
-* **Threat:** with `-o -g` and `--numeric-ids`, a client asks a root daemon to `fchown` files to any
-  uid and gid, including `0`.
-* **In place:** as `srsync`, `fchown` fails and the error is ignored, so it is harmless.
-* **Gaps:** no module-level policy to force or limit owners.
-* **Risk:** L × H → **Medium** (High when run as root).
-* **Recommendation:** REC-01.
+* **Threat:** with `-o -g` and `--numeric-ids`, a client asks a privileged daemon to apply
+  arbitrary UID/GID values.
+* **In place:** module policy defaults to forcing the daemon UID/GID; `force_uid`/`force_gid` can
+  set explicit values. `owner = "keep"` is an explicit opt-in limited by OS permissions. The
+  systemd unit drops capabilities and the README advises against root execution.
+* **Gaps:** a custom deployment can run with broad privileges and configure `owner = "keep"`.
+* **Risk:** L × M → **Low for the supplied service unit**; higher for custom root deployments.
+* **Recommendation:** REC-01 and REC-02 implemented.
 
 #### E-04 Memory-safety or logic bugs in pre-authentication parsing
 
@@ -752,23 +728,19 @@ Format for every entry:
   * Memory-safe Rust; `unsafe` is confined to `srsync-fs`.
   * Bounded decoding (D-03).
   * The daemon runs unprivileged and sandboxed.
-* **Gaps:** no fuzzing of frame decoders, listing validation or certificate handling. No
-  dependency vulnerability gate (T-09).
+* **Gaps:** bounded property tests exist for frame decoding and path splitting, but there are no
+  cargo-fuzz targets for listing validation or certificate handling, and fuzz CI is deferred.
+  The release script runs dependency audit and policy checks, but it is not yet a CI gate.
 * **Risk:** L × H → **Medium**.
 * **Recommendation:** REC-11, REC-18.
 
 #### E-05 Escaping the service sandbox
 
-* **In place:** the unit sets `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`,
-  `PrivateTmp`, `PrivateDevices`, `ProtectKernelTunables`, `ProtectKernelModules`,
-  `ProtectControlGroups`, `RestrictAddressFamilies`, `RestrictNamespaces`, `LockPersonality`,
-  `MemoryDenyWriteExecute`, `SystemCallArchitectures=native` and per-module `ReadWritePaths`.
-* **Gaps:**
-  * The unit is missing `RestrictSUIDSGID=yes`, `CapabilityBoundingSet=` (empty),
-    `AmbientCapabilities=`, `UMask=0027`, `LimitCORE=0`, `SystemCallFilter=@system-service`,
-    `ProtectProc=invisible`, `ProtectClock`, `ProtectHostname`, `ProtectKernelLogs` and
-    `RestrictRealtime`.
-  * The launchd plist has no sandbox profile.
+* **In place:** the unit sets `NoNewPrivileges`, `RestrictSUIDSGID`, `UMask=0077`, `LimitCORE=0`,
+  an empty capability set, syscall filtering, `ProtectSystem=strict`, `ProtectHome`, private tmp
+  and devices, kernel/process restrictions, and per-module `ReadWritePaths`.
+* **Gaps:** the launchd plist has no sandbox profile; operators must review platform-specific
+  service permissions.
 * **Risk:** L × M → **Low**.
 * **Recommendation:** REC-02.
 
@@ -776,20 +748,23 @@ Format for every entry:
 
 * **Threat:** a client pushes `module/www/passwd → /etc/shadow`. srsync never follows it, but a web
   server, indexer or root backup job reading the module might (EE6).
-* **In place:** srsync's own confinement (T-03).
-* **Gaps:** no daemon option to refuse or "munge" symlinks with absolute or escaping targets.
+* **In place:** srsync's own confinement (T-03); daemon modules can keep links, accept only
+  non-escaping relative links, or refuse
+  all links; writable modules default to the safe policy.
+* **Gaps:** there is no link-munging mode that rewrites accepted targets.
 * **Risk:** M × M → **Medium** (deployment-dependent).
-* **Recommendation:** REC-10.
+* **Recommendation:** REC-10 implemented except optional link munging.
 
 #### E-07 Privilege gain on a client that pulls as root
 
 * **Threat:** the mirror of E-01, E-02 and E-03. Root on a client runs
   `srsync -a server:mod/ /srv/restore/`. A malicious or impostor server sets setuid-root modes,
   root ownership, `security.capability` xattrs, and symlinks in the restored tree.
-* **In place:** names, paths and specials are validated (T-05).
-* **Gaps:** the same lack of masking on the client receiver.
-* **Risk:** L × H → **Medium**.
-* **Recommendation:** REC-01, REC-10.
+* **In place:** client receiver applies the same set-ID mask, xattr namespace policy, owner mapping,
+  and optional `--safe-links` policy as the server receiver.
+* **Gaps:** an operator can explicitly enable set-ID preservation or broad xattr namespaces.
+* **Risk:** L × M → **Low by default**.
+* **Recommendation:** REC-01, REC-10 implemented.
 
 ---
 
@@ -797,67 +772,69 @@ Format for every entry:
 
 ### 7.1 Summary of significant findings
 
-| Rank | Finding | Threats | Risk |
-|---|---|---|---|
-| 1 | Pushed files keep setuid/setgid bits and privileged xattrs; root deployments allow setuid-root | E-01, E-02, E-03, E-07 | **High** (Critical as root) |
-| 2 | No per-session audit trail on the daemon | R-01 | **High** |
-| 3 | Destructive pushes: `allow_delete` defaults to `true`, `--max-delete` is client-controlled, no versioning | T-04 | **High** |
-| 4 | Unknown config keys silently ignored; README documents non-existent keys; config and `known_hosts` not permission-checked | T-07, D-05 | Medium |
-| 5 | Flight recorder uses a predictable `/tmp` name, follows symlinks, umask permissions | T-08, I-07 | Medium |
-| 6 | Session limits bypassed before `Hello` and by `ListModules`; no handshake concurrency or per-IP cap | D-01, D-02 | Medium |
-| 7 | Unsigned release artefacts; no dependency audit; broken `cargo-auditable` line | T-09, E-04 | Medium |
-| 8 | Wildcard `allow = ["*"]` widens access silently | S-07, I-05 | Medium |
-| 9 | No disk quota or partial-file expiry | D-04 | Medium |
-| 10 | No safe-links / munge-links | T-05, E-06 | Medium |
+| Rank | Finding | Threats | Current status | Residual risk |
+|---|---|---|---|---|
+| 1 | Privileged metadata from peers | E-01, E-02, E-03, E-07 | Set-ID stripped and xattrs allowlisted by default; owner IDs are force-mapped by module policy | Low by default; higher only when explicitly enabled |
+| 2 | Incomplete session audit trail | R-01 | Authentication, module requests and session start/end are logged | Medium; no path/outcome aggregates or remote address |
+| 3 | Destructive pushes and no versioning | T-04 | `allow_delete=false`, server `max_delete`, and append-only mode are implemented | High for writable modules without snapshots/versioning |
+| 4 | Configuration and trust-store mistakes | T-07, D-05 | Strict keys and config ownership/mode checks; known-host write warning | Low; explicit permission-check escape hatch remains |
+| 5 | Diagnostic-file symlink/race | T-08, I-07 | Random exclusive no-follow files and mode `0600` | Low; parent directories are environment-controlled |
+| 6 | Handshake/session exhaustion | D-01, D-02 | Handshake semaphore, bounded per-IP buckets, 15-second hello deadline and early per-key count | Medium; still needs traffic/load testing |
+| 7 | Release and dependency supply chain | T-09, E-04 | Release gate and artifact signing implemented in script | Medium; no CI execution or published signing key |
+| 8 | Wildcard module access | S-07, I-05 | Startup/check warns with resolved key names | Low; wildcard still intentionally grants future keys |
+| 9 | Disk exhaustion and stale partials | D-04 | `max_file_size` and `max_partial_age` implemented | Medium; quotas and `backup_dir` remain deferred |
+| 10 | Unsafe received links | T-05, E-06 | Client safe-link option and daemon `safe`/`refuse` policies | Low by default for writable modules |
 
 ### 7.2 Recommendations
 
-Each item names the change, where it goes, and the threats it closes. Code items are written so
-they can be handed to an implementer directly.
+Each recommendation records implementation status against the source and tests at the end of its
+row. Deferred work is not implied to be complete by the presence of a configuration field or a
+documentation entry.
 
-| ID | Priority | Recommendation | Closes |
-|---|---|---|---|
-| REC-01 | **P0** | **Mode, xattr and owner policy on every receiver.** (a) Mask `S_ISUID\|S_ISGID` (`0o6000`) from `entry.mode` before every `fchmod` in `receiver.rs`, unless explicitly allowed: a new module option `allow_suid = false` (default) on the daemon, `--preserve-suid` on the client. (b) Allowlist xattr names to `user.*` by default, with a module option `xattr_namespaces = ["user"]`. Drop others with a `WarnCode`. (c) Add module options `force_uid` / `force_gid`, or `owner = "keep" \| "daemon"` (default `daemon`), so a root daemon never `fchown`s to client-chosen IDs unless configured to. Add e2e tests for each. | E-01, E-02, E-03, E-07 |
-| REC-02 | **P0** | **Harden `contrib/systemd/srsync.service`:** `RestrictSUIDSGID=yes`, `UMask=0027`, `LimitCORE=0`, `CapabilityBoundingSet=`, `AmbientCapabilities=`, `SystemCallFilter=@system-service`, `SystemCallErrorNumber=EPERM`, `ProtectProc=invisible`, `ProcSubset=pid`, `ProtectClock=yes`, `ProtectHostname=yes`, `ProtectKernelLogs=yes`, `RestrictRealtime=yes`. Replace the README "running as root" advice with "do not run as root; use `force_uid`/`force_gid` (REC-01)". Recommend `nosuid,nodev` mounts for module filesystems. | E-01, E-05, I-06 |
-| REC-03 | P1 | **Safe diagnostic files.** Create the flight-recorder dump with `O_CREAT\|O_EXCL\|O_NOFOLLOW\|O_CLOEXEC`, mode `0600`, and a random name (the `tempfile` crate or `rustix` with a random suffix). Prefer `$XDG_STATE_HOME/srsync/` (macOS: `~/Library/Logs/srsync/`) over `$TMPDIR`. Open `--log-file` with `O_NOFOLLOW` and mode `0600` when creating. | T-08, I-07 |
-| REC-04 | P1 | **Audit log.** Emit `tracing::info!(target: "srsync::audit", …)` at session start (session id, key name, fingerprint, remote address, module, direction, requested paths, `delete`/`dry_run` flags) and at session end (outcome or abort code, files created/updated/deleted, bytes, duration). Log handshake rejections (alert 49) with remote address and presented fingerprint, rate-limited. Document journald forwarding (`systemd-journal-remote` or rsyslog). | R-01, R-03 |
-| REC-05 | P1 | **Safer delete defaults.** Change the `allow_delete` default to `false`, matching the fail-safe `read_only = true`. Add a daemon-side module option `max_delete` that caps the client's value (`min(client, module)`) and aborts with exit 25 when exceeded. | T-04 |
-| REC-06 | P2 | **Write-protection features.** Module option `append_only = true` (refuse overwrite and delete). Module option `backup_dir` (move replaced and deleted files aside, like rsync `--backup-dir`). Daemon-side `max_file_size` and `max_partial_age` (expire `.srsync-partial`). Document filesystem quotas and snapshots (ZFS, btrfs, LVM) for backup modules. | T-04, D-04 |
-| REC-07 | P1 | **Strict configuration parsing.** Add `#[serde(deny_unknown_fields)]` to `DaemonConfigFile`, `ServerSection`, `LimitsSection`, `ModuleSection` and the client `ClientConfigFile`, or at least turn unknown keys into `--check` errors. Fix README §8 so it shows only real keys (`[limits] max_sessions`, not `max_connections`, and no `require_address_validation`). | T-07, S-06 |
-| REC-08 | P1 | **Permission and owner checks** for `srsyncd.toml`: refuse if group/other-writable or owned by a non-root user other than the service user. Add an owner check (root or service user) to `authorized_keys`. Warn on group/other-writable `known_hosts` on the client. Implement `limits.max_bw_total` with a shared token bucket, or reject the key until it is implemented. | T-07, D-05 |
-| REC-09 | P2 | **Wildcard visibility.** Make `srsync serve --check` print, for each module with `allow = ["*"]`, the resolved list of keys that currently have access. Log a warning at startup and reload. Document per-tenant modules as the way to keep keys apart. | S-07, I-05 |
-| REC-10 | P2 | **Symlink policy.** Client option `--safe-links` (skip symlinks whose target is absolute or escapes the transfer root). Daemon module option `symlinks = "keep" \| "safe" \| "refuse"` (default `safe` for writable modules). | T-05, E-06, E-07 |
-| REC-11 | P1 | **Supply chain.** Sign release tarballs and checksums (minisign, cosign or GPG) and publish the public key in the README. Use signed git tags. Add `cargo deny check` (advisories, licences, sources) and `cargo audit` to the release gate. Enable `cargo auditable build` and fix line 17 of `scripts/release_srsync.sh`. Automate macOS `codesign` and notarisation. | T-09, E-04 |
-| REC-12 | P2 | **Key protection.** Optional passphrase-encrypted PKCS#8 (`-----BEGIN ENCRYPTED PRIVATE KEY-----`) or an OS keychain backend. `mlock` the key buffer where available. Zeroize DER copies held by `Identity`. Open the key file first and `fstat` the descriptor, instead of `metadata` then `read`. | S-02, I-06 |
-| REC-13 | P2 | **DoS limits.** Guard the accept loop with a `Semaphore` capping concurrent handshakes, plus a per-source-IP token bucket. Count a connection against `max_sessions_per_key` as soon as the peer is authenticated, not at `Hello`. Reduce the effective hello deadline to about 15 s. Set `zstd` `window_log_max(24)` on every decoder (`receiver.rs`, `client.rs`, daemon list and transfer decoders). | D-01, D-02, D-03 |
-| REC-14 | P3 | **Post-quantum by default.** Change the `min_identity` default to `"ml-dsa-65"` for new configurations. Add a client option `require_pq_host = true` that refuses Ed25519 server keys. | S-05 |
-| REC-15 | P3 | **Revocation and rotation.** Optional `expires=YYYY-MM-DD` field in `authorized_keys` lines. A `srsync key revoke NAME` helper that removes the line and signals the daemon. A documented rotation runbook. | S-02 |
-| REC-16 | P3 | **First-contact hygiene.** Show the fingerprint in a form that is easy to compare (for example word groups) and the `srsync key scan` command to run on the server. Document distributing `known_hosts` lines through configuration management. | S-04 |
-| REC-17 | P3 | **Kernel-enforced confinement on Linux.** Use `openat2(RESOLVE_BENEATH\|RESOLVE_NO_SYMLINKS\|RESOLVE_NO_MAGICLINKS)` when available in `SafeRoot`, falling back to the current walk. | T-03 |
-| REC-18 | P2 | **Fuzzing.** `cargo-fuzz` targets for `read_frame` / postcard decoding of `Control`, `ListFrame` and `TransferFrame`; for `validate_listing`; for `split_relative`; and for `Fingerprint::cert_info`. Run them in CI for a fixed time per commit. | E-04, D-03 |
+| ID | Priority | Recommendation | Closes | Status |
+|---|---|---|---|---|
+| REC-01 | **P0** | Mask setuid/setgid, filter xattr namespaces, and apply module owner/UID/GID policy on every receiver. Client `--preserve-suid` is explicit opt-in; default receiver policy strips bits and permits only `user.*`. | E-01, E-02, E-03, E-07 | **Implemented**; helper/unit tests and live push test cover masks and xattr filtering |
+| REC-02 | **P0** | Harden systemd with `RestrictSUIDSGID`, `UMask=0077`, core/capability/process/kernel/syscall restrictions; advise a dedicated unprivileged account and `nosuid,nodev` module mounts. | E-01, E-05, I-06 | **Implemented** in unit and README; launchd sandboxing remains platform-limited |
+| REC-03 | P1 | Create random exclusive no-follow flight-recorder files under platform state/log directories with mode `0600`; open explicit log files without following symlinks. | T-08, I-07 | **Implemented**; mode and symlink tests added |
+| REC-04 | P1 | Add daemon audit events for auth/session/module activity and rate-limit handshake failures; complete records with peer address, paths, outcome and transfer aggregates. | R-01, R-03 | **Partial**; basic events exist, detailed transfer context and remote address remain open |
+| REC-05 | P1 | Default `allow_delete` to false and clamp client deletion limits against module `max_delete`. | T-04 | **Implemented**; config and live QUIC cap test added |
+| REC-06 | P2 | Implement append-only, max file size and partial age; add `backup_dir` only with safe atomic/versioning semantics; document filesystem quotas/snapshots. | T-04, D-04 | **Partial**; `backup_dir` and project-specific quota enforcement deferred |
+| REC-07 | P1 | Reject unknown daemon/client configuration fields and show only supported keys in README. | T-07, S-06 | **Implemented**; strict parsing and unknown-field tests added |
+| REC-08 | P1 | Check daemon config and authorized-key ownership/modes, warn on writable known_hosts; reject unsupported shared `max_bw_total`. | T-07, D-05 | **Partial**; checks and rejection are implemented, shared bandwidth bucket deferred |
+| REC-09 | P2 | Warn and print resolved authorized key names for wildcard module access at startup and `serve --check`. | S-07, I-05 | **Partial**; startup and check warnings exist; reload warning output remains open |
+| REC-10 | P2 | Add client safe-link and daemon `keep`/`safe`/`refuse` policies. | T-05, E-06, E-07 | **Implemented**; helper and local sync tests added |
+| REC-11 | P1 | Gate release on dependency audit/policy, auditable builds, signed archives/checksums, optional signed tags and macOS signing/notarization. Publish the signing public key and run the gate in CI. | T-09, E-04 | **Partial**; script implements gates/signing; public-key publication and CI execution deferred |
+| REC-12 | P2 | Add encrypted PKCS#8/keychain storage, `mlock`, and DER zeroization; ensure key file permissions are checked from opened-descriptor metadata. | S-02, I-06 | **Partial**; descriptor fstat implemented; encrypted storage, keychain, mlock and DER zeroization deferred |
+| REC-13 | P2 | Bound handshakes/per-IP traffic, count authenticated sessions before Hello, set 15-second hello deadline, and cap every zstd decoder window. | D-01, D-02, D-03 | **Implemented**; Linux tests pass; load testing remains open |
+| REC-14 | P3 | Default daemon identity policy to ML-DSA-65 and let clients require PQ server identities via CLI or config. | S-05 | **Implemented**; host trust tests added |
+| REC-15 | P3 | Parse UTC key expiration, provide `key revoke`, and document rotation/reload. | S-02 | **Partial**; expiration and revoke are implemented; revoke requires an explicit daemon reload |
+| REC-16 | P3 | Group first-contact fingerprints, show an out-of-band `key scan` hint, and document managed known_hosts distribution. | S-04 | **Implemented**; grouped fingerprints parse as well as display |
+| REC-17 | P3 | Use Linux `openat2` beneath/no-symlink resolution with the existing component walk as fallback. | T-03 | **Implemented**; symlink confinement tests cover the fallback-compatible behavior |
+| REC-18 | P2 | Add bounded property tests now; create cargo-fuzz targets and run fixed-time CI fuzzing for protocol, listing, path and certificate parsers. | E-04, D-03 | **Partial**; arbitrary-byte frame and `split_relative` property tests added; cargo-fuzz/CI deferred |
 
 ---
 
 ## 8. Operator hardening checklist
 
-These steps can be taken today, without code changes.
+These steps can be taken today by administrators using the supplied binaries and service files.
 
 **Server**
 
 - [ ] Run the daemon as the dedicated `srsync` account (never root).
-- [ ] Add `RestrictSUIDSGID=yes`, `UMask=0027` and `LimitCORE=0` to the unit (`systemctl edit srsync`).
+- [ ] Confirm the installed unit includes `RestrictSUIDSGID=yes`, `UMask=0077`, an empty
+      capability set, syscall filtering and `LimitCORE=0` (the repository unit does).
 - [ ] Mount module filesystems with `nosuid,nodev` (and `noexec` where possible), or keep modules
       unreadable by untrusted local users (`chmod 0750`, group `srsync`).
 - [ ] `chown root:srsync /etc/srsync/authorized_keys /etc/srsync/srsyncd.toml && chmod 0640` both;
       `chown srsync:srsync /etc/srsync/host.key && chmod 0600`.
 - [ ] Set `min_identity = "ml-dsa-65"` unless Ed25519 clients are required.
-- [ ] Set `allow_delete = false` explicitly on every module that does not need it, and double-check
-      the spelling (unknown keys are ignored, T-07).
+- [ ] Keep `allow_delete = false` unless a module needs deletions; this is the default. Unknown
+      configuration keys fail validation instead of being silently ignored.
 - [ ] Prefer one module per client or tenant. Avoid `allow = ["*"]` on writable modules.
 - [ ] List only writable module paths in `ReadWritePaths=`. Read-only modules stay read-only at
       the OS level too.
-- [ ] Use `[limits] max_sessions`, `max_sessions_per_key` and `max_bw_per_session`. Note that
-      `max_connections`, `require_address_validation` and `max_bw_total` currently have **no effect**.
+- [ ] Use `[limits] max_sessions`, `max_sessions_per_key`, `max_handshakes`, `per_ip_rate`,
+      `per_ip_burst` and `max_bw_per_session`. `max_bw_total` is rejected until implemented.
 - [ ] Firewall UDP 8730 to known client networks where possible.
 - [ ] Put backup modules on a filesystem with quotas and scheduled snapshots.
 - [ ] Forward journald to a central log host.
@@ -870,11 +847,11 @@ These steps can be taken today, without code changes.
       `srsync key trust`. Never accept a TOFU prompt on an untrusted network.
 - [ ] Use one identity per machine. Keep `~/.config/srsync` at `0700`.
 - [ ] Use `--host-fingerprint` or a pre-populated `known_hosts` in scripts and CI.
-- [ ] Do not pull with `-a` as root from a server you do not fully trust. Pull as an unprivileged
-      user (ownership changes then fail harmlessly) and add `--no-perms` (modes are masked to `0777`)
-      until REC-01 is implemented.
-- [ ] On shared machines, set `TMPDIR` to a private directory (`mkdir -m 700 ~/.cache/tmp`) so the
-      flight recorder cannot be raced (T-08).
+- [ ] Use `--require-pq-host` or `defaults.require_pq_host = true` when Ed25519 host keys are not
+      acceptable.
+- [ ] Use `--safe-links` when pulling symlinks from a host that should not choose escaping targets.
+- [ ] Keep `known_hosts` non-writable by group/others; srsync warns if it is not.
+- [ ] Protect `-vvv` logs and flight-recorder dumps: they can contain sensitive path and peer details.
 
 ---
 
@@ -884,19 +861,20 @@ Tests that should exist (✓ = already present in the suite).
 
 | Threat | Test |
 |---|---|
-| S-01 | ✓ Unauthorised client is rejected with alert 49 / `0x131` (`net_tests.rs`); unauthorised `ls` exits 5 (`e2e_tests.rs`). Add: authorised fingerprint presented with a different algorithm is rejected. |
+| S-01 | ✓ Unauthorized client is rejected with alert 49 / `0x131` (`net_tests.rs`); unauthorized `ls` exits 5 (`e2e_tests.rs`). |
 | S-03 | ✓ Pinned host with a different key fails with `HostKeyMismatch` (`net_tests.rs`) and exit 5 "HOST KEY MISMATCH" (`e2e_tests.rs`). |
-| S-04 | ✓ Unknown host in non-interactive mode exits 5 with a `srsync key trust` hint (`e2e_tests.rs`). Add: PTY test that the prompt is not overwritten by progress and that Ctrl-C exits 130 (so far verified only by hand). |
-| T-03 | ✓ Symlink confinement, module root protection, `..` rejected. Add: race test that swaps a directory for a symlink between listing and write. |
-| T-04 | ✓ `read_only` and `allow_delete = false` enforced with exit 5 (`e2e_tests.rs`). Add (after REC-05): daemon `max_delete` caps the client value. |
-| T-07 | ✓ `authorized_keys` mode preserved and tightened (`net_tests.rs`). Add (after REC-07): unknown key in `srsyncd.toml` makes `--check` fail. |
-| T-08 | Add (after REC-03): a pre-existing symlink at the dump path is not followed; the dump has mode `0600`. |
-| R-01 | Add (after REC-04): a push produces start and end audit events with key name, module and counts. |
-| D-02 | Add (after REC-13): more than `max_sessions_per_key` pre-`Hello` connections are refused. |
-| D-03 | Add: oversized frame, too-deep path and too many entries each yield `Protocol` errors, not allocation. |
-| E-01 | Add (after REC-01): pushing a `04755` file results in `0755` on the daemon unless `allow_suid = true`. |
-| E-02 | Add (after REC-01): a `trusted.*` or `security.*` xattr is dropped with a warning. |
-| E-04 | Add (REC-18): fuzz targets run in CI. |
+| S-04 | ✓ Unknown host in non-interactive mode exits 5 with a `srsync key trust` hint (`e2e_tests.rs`); interactive prompt/Ctrl-C behavior was manually verified. |
+| S-02 | ✓ Expiration parse/rejection and key removal are tested in `net_tests.rs`; active sessions are not terminated automatically at expiry. |
+| T-03 | ✓ Symlink confinement, module root protection, and `..` rejection. Add: race test that swaps a directory for a symlink between listing and write. |
+| T-04 | ✓ `read_only`, delete policy, append-only, and server `max_delete` clamp (unit/e2e); no built-in `backup_dir` yet. |
+| T-07 | ✓ unknown keys fail validation; insecure daemon config is refused; authorized-key permissions and wildcard warnings are tested. |
+| T-08 | ✓ log file no-follow/mode test and flight-recorder `0600`/random-name test. |
+| R-01 | Audit events are emitted in code; add tests asserting event fields once remote address/outcome are added. |
+| D-02 | ✓ code counts authenticated connections before Hello; add concurrency/load testing for the configured limits. |
+| D-03 | ✓ Arbitrary-byte frame and `split_relative` property tests; add `validate_listing` and certificate fuzz targets. |
+| E-01 | ✓ live push of a `04755` file arrives as `0755` by default. |
+| E-02 | ✓ xattr namespace filtering unit test; add platform-specific xattr filesystem integration coverage. |
+| E-04 | Partial: `cargo audit`/`cargo deny` release gate and bounded property tests exist; sustained cargo-fuzz CI remains deferred. |
 
 ---
 
@@ -907,9 +885,9 @@ Tests that should exist (✓ = already present in the suite).
 | Compromised endpoint (malware running as the operator or the service account) | It can read keys and data directly; no transport design prevents this (`ARCHITECTURE.md` §5.1). |
 | Traffic analysis (I-02) | Padding would cost bandwidth for a file-transfer tool; accepted. |
 | Server fingerprint discoverable by anyone (I-03) | Inherent to authenticated TLS servers. |
-| DoS by an authorised key within configured limits | Accepted by design; limits are the control. |
+| DoS by an authorized key within configured limits | Accepted by design; limits are the control. |
 | Content-level malware in synced files | srsync transports bytes; scanning is a deployment concern. |
-| macOS-specific behaviour (`MacFs`, launchd) | Written but not executed in this review. The threats apply equally; verification is pending a macOS run. |
+| macOS-specific behavior (`MacFs`, launchd) | Written but not executed in this review. The threats apply equally; verification is pending a macOS run. |
 
 ---
 
@@ -928,3 +906,4 @@ Revisit this document whenever any of the following changes:
 | Date | Change |
 |---|---|
 | 2026-12-14 | Initial STRIDE model for srsync 1.0.0. |
+| 2026-12-14 | Updated after REC-01…REC-18 implementation review; marked deferred items and residual gaps. |

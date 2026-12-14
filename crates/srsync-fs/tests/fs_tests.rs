@@ -29,11 +29,17 @@ fn safe_root_confinement_table_from_spec() {
     assert!(matches!(root.locate(b"", None).unwrap(), Located::Root));
     assert!(matches!(
         root.locate(b"a/b", None).unwrap(),
-        Located::Entry { kind: Some(EntryKind::Dir), .. }
+        Located::Entry {
+            kind: Some(EntryKind::Dir),
+            ..
+        }
     ));
     assert!(matches!(
         root.locate(b"a/b/file.txt", None).unwrap(),
-        Located::Entry { kind: Some(EntryKind::File), .. }
+        Located::Entry {
+            kind: Some(EntryKind::File),
+            ..
+        }
     ));
     assert!(matches!(
         root.locate(b"a/b/missing", None).unwrap(),
@@ -43,11 +49,17 @@ fn safe_root_confinement_table_from_spec() {
     // escape, inside as last component -> Symlink, not followed
     assert!(matches!(
         root.locate(b"escape", None).unwrap(),
-        Located::Entry { kind: Some(EntryKind::Symlink), .. }
+        Located::Entry {
+            kind: Some(EntryKind::Symlink),
+            ..
+        }
     ));
     assert!(matches!(
         root.locate(b"inside", None).unwrap(),
-        Located::Entry { kind: Some(EntryKind::Symlink), .. }
+        Located::Entry {
+            kind: Some(EntryKind::Symlink),
+            ..
+        }
     ));
 
     // Symlink as intermediate component -> error; nothing outside opened
@@ -71,7 +83,15 @@ fn safe_root_confinement_table_from_spec() {
     assert!(root.locate(b"a/b/file.txt/x", None).is_err());
 
     // Invalid relative paths rejected before any syscall
-    for bad in [&b".."[..], b"a/../..", b"/etc", b"a//b", b"a/", b"./a", b"a\0b"] {
+    for bad in [
+        &b".."[..],
+        b"a/../..",
+        b"/etc",
+        b"a//b",
+        b"a/",
+        b"./a",
+        b"a\0b",
+    ] {
         assert_eq!(
             root.locate(bad, None).err().unwrap().kind(),
             std::io::ErrorKind::InvalidInput
@@ -89,7 +109,10 @@ fn safe_root_confinement_table_from_spec() {
     let root_via_link = SafeRoot::open(&link_to_mod).unwrap();
     assert!(matches!(
         root_via_link.locate(b"a/b/file.txt", None).unwrap(),
-        Located::Entry { kind: Some(EntryKind::File), .. }
+        Located::Entry {
+            kind: Some(EntryKind::File),
+            ..
+        }
     ));
 
     // Renaming module after open keeps addressing original dir
@@ -98,7 +121,10 @@ fn safe_root_confinement_table_from_spec() {
     fs::create_dir(&module).unwrap();
     assert!(matches!(
         root.locate(b"a/b/file.txt", None).unwrap(),
-        Located::Entry { kind: Some(EntryKind::File), .. }
+        Located::Entry {
+            kind: Some(EntryKind::File),
+            ..
+        }
     ));
 }
 
@@ -114,12 +140,21 @@ fn fd_operations_and_platform_fs() {
     fs_impl.advise_sequential(f.as_fd());
     f.write_all(b"hello world").unwrap();
     fchmod(f.as_fd(), 0o640).unwrap();
-    let ts = Timestamp { secs: 1_700_000_000, nanos: 123_000_000 };
+    let ts = Timestamp {
+        secs: 1_700_000_000,
+        nanos: 123_000_000,
+    };
     futimens(f.as_fd(), ts).unwrap();
     fs_impl.sync(f.as_fd()).unwrap();
     drop(f);
 
-    rename_at(root.root_fd(), b".hello.00000001.srsync-tmp", root.root_fd(), b"hello.txt").unwrap();
+    rename_at(
+        root.root_fd(),
+        b".hello.00000001.srsync-tmp",
+        root.root_fd(),
+        b"hello.txt",
+    )
+    .unwrap();
     let st = lstat_at(root.root_fd(), b"hello.txt").unwrap();
     assert_eq!(st.kind, EntryKind::File);
     assert_eq!(st.size, 11);
@@ -129,13 +164,24 @@ fn fd_operations_and_platform_fs() {
     // Copy range
     let src_f = open_file_ro(root.root_fd(), b"hello.txt").unwrap();
     let dst_f = open_file_temp(root.root_fd(), b".copy.00000001.srsync-tmp").unwrap();
-    let copied = fs_impl.copy_range(src_f.as_fd(), 0, dst_f.as_fd(), 0, 11).unwrap();
+    let copied = fs_impl
+        .copy_range(src_f.as_fd(), 0, dst_f.as_fd(), 0, 11)
+        .unwrap();
     assert_eq!(copied, 11);
     drop(src_f);
     drop(dst_f);
-    rename_at(root.root_fd(), b".copy.00000001.srsync-tmp", root.root_fd(), b"copy.txt").unwrap();
+    rename_at(
+        root.root_fd(),
+        b".copy.00000001.srsync-tmp",
+        root.root_fd(),
+        b"copy.txt",
+    )
+    .unwrap();
     let mut content = String::new();
-    open_file_ro(root.root_fd(), b"copy.txt").unwrap().read_to_string(&mut content).unwrap();
+    open_file_ro(root.root_fd(), b"copy.txt")
+        .unwrap()
+        .read_to_string(&mut content)
+        .unwrap();
     assert_eq!(content, "hello world");
 
     // Symlink + readlink + utimens_at_nofollow
@@ -196,9 +242,21 @@ fn fd_operations_and_platform_fs() {
 
 #[test]
 fn names_and_idmap() {
-    let cs = FsCaps { case_sensitive: true, normalization_sensitive: true, ..Default::default() };
-    let ci = FsCaps { case_sensitive: false, normalization_sensitive: false, ..Default::default() };
-    let ni = FsCaps { case_sensitive: true, normalization_sensitive: false, ..Default::default() };
+    let cs = FsCaps {
+        case_sensitive: true,
+        normalization_sensitive: true,
+        ..Default::default()
+    };
+    let ci = FsCaps {
+        case_sensitive: false,
+        normalization_sensitive: false,
+        ..Default::default()
+    };
+    let ni = FsCaps {
+        case_sensitive: true,
+        normalization_sensitive: false,
+        ..Default::default()
+    };
 
     assert_ne!(match_key(b"Makefile", cs), match_key(b"makefile", cs));
     assert_eq!(match_key(b"Makefile", ci), match_key(b"makefile", ci));

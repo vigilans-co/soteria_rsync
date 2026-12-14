@@ -2,13 +2,16 @@ use std::io::{self, Read};
 use std::time::Duration;
 
 use srsync_net::{
-    AddressFamily, Fingerprint, Identity, KeyAlgorithm, KnownHosts, authorize_key_in_file,
-    default_key_name, format_host_port, pub_path_for, scan_host,
+    AddressFamily, Fingerprint, Identity, KeyAlgorithm, KnownHosts,
+    authorize_key_in_file_with_expiry, default_key_name, format_host_port, pub_path_for,
+    remove_key_in_file, scan_host,
 };
 use srsync_proto::DEFAULT_PORT;
 
 use crate::cli::{KeyAlgoArg, KeyCommand, KeySubcommand, KeygenArgs};
-use crate::config::{default_identity_path, default_known_hosts_path, expand_tilde, parse_duration};
+use crate::config::{
+    default_identity_path, default_known_hosts_path, expand_tilde, parse_duration,
+};
 use crate::exit::{CliError, map_net_error};
 
 fn map_algo(a: KeyAlgoArg) -> KeyAlgorithm {
@@ -83,7 +86,8 @@ pub async fn run_key_command(cmd: KeyCommand) -> Result<(), CliError> {
             known_hosts,
         } => {
             let port = port.unwrap_or(DEFAULT_PORT);
-            let fp = Fingerprint::parse(&fingerprint).map_err(|e| CliError::usage(e.to_string()))?;
+            let fp =
+                Fingerprint::parse(&fingerprint).map_err(|e| CliError::usage(e.to_string()))?;
             let kh_path = known_hosts
                 .map(|p| expand_tilde(&p))
                 .unwrap_or_else(default_known_hosts_path);
@@ -91,7 +95,11 @@ pub async fn run_key_command(cmd: KeyCommand) -> Result<(), CliError> {
             let alg = map_algo(algo);
             KnownHosts::trust_in_file(&kh_path, &hp, alg, fp)
                 .map_err(|e| map_net_error(e, None))?;
-            println!("Trusted {hp} {} {fp} in {}", alg.pub_tag(), kh_path.display());
+            println!(
+                "Trusted {hp} {} {fp} in {}",
+                alg.pub_tag(),
+                kh_path.display()
+            );
             Ok(())
         }
         KeySubcommand::Forget {
@@ -104,12 +112,19 @@ pub async fn run_key_command(cmd: KeyCommand) -> Result<(), CliError> {
                 .map(|p| expand_tilde(&p))
                 .unwrap_or_else(default_known_hosts_path);
             let hp = format_host_port(&host, port);
-            let removed = KnownHosts::forget_in_file(&kh_path, &hp)
-                .map_err(|e| map_net_error(e, None))?;
-            println!("Removed {removed} entry(s) for {hp} from {}", kh_path.display());
+            let removed =
+                KnownHosts::forget_in_file(&kh_path, &hp).map_err(|e| map_net_error(e, None))?;
+            println!(
+                "Removed {removed} entry(s) for {hp} from {}",
+                kh_path.display()
+            );
             Ok(())
         }
-        KeySubcommand::Authorize { pub_line, file } => {
+        KeySubcommand::Authorize {
+            pub_line,
+            file,
+            expires,
+        } => {
             let line = if pub_line == "-" {
                 let mut buf = String::new();
                 io::stdin()
@@ -120,7 +135,8 @@ pub async fn run_key_command(cmd: KeyCommand) -> Result<(), CliError> {
                 pub_line
             };
             let path = expand_tilde(&file);
-            let entry = authorize_key_in_file(&path, &line).map_err(|e| map_net_error(e, None))?;
+            let entry = authorize_key_in_file_with_expiry(&path, &line, expires.as_deref())
+                .map_err(|e| map_net_error(e, None))?;
             println!(
                 "Authorized {} ({}) in {}",
                 entry.name,
@@ -128,6 +144,18 @@ pub async fn run_key_command(cmd: KeyCommand) -> Result<(), CliError> {
                 path.display()
             );
             Ok(())
+        }
+        KeySubcommand::Revoke { name, file } => {
+            let path = expand_tilde(&file);
+            if remove_key_in_file(&path, &name).map_err(|e| map_net_error(e, None))? {
+                println!("Revoked key {name} from {}", path.display());
+                Ok(())
+            } else {
+                Err(CliError::usage(format!(
+                    "key {name:?} not found in {}",
+                    path.display()
+                )))
+            }
         }
     }
 }

@@ -11,6 +11,7 @@ pub mod sender;
 pub mod stats;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use srsync_fs::{PlatformFs, SafeRoot};
 use srsync_proto::{Link, SessionOptions, SideStats};
@@ -23,6 +24,89 @@ pub use mem_link::MemLink;
 pub use receiver::run_receiver;
 pub use sender::run_sender;
 pub use stats::{BottleneckVerdict, StatsCollector, attribute_bottleneck};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SymlinkPolicy {
+    #[default]
+    Keep,
+    Safe,
+    Refuse,
+}
+
+#[derive(Clone, Debug)]
+pub struct ReceivePolicy {
+    pub allow_suid: bool,
+    pub xattr_namespaces: Option<Vec<String>>,
+    pub force_uid: Option<u32>,
+    pub force_gid: Option<u32>,
+    pub symlinks: SymlinkPolicy,
+    pub append_only: bool,
+    pub max_file_size: Option<u64>,
+    pub max_partial_age: Option<Duration>,
+}
+
+impl Default for ReceivePolicy {
+    fn default() -> Self {
+        Self {
+            allow_suid: false,
+            xattr_namespaces: Some(vec!["user".into()]),
+            force_uid: None,
+            force_gid: None,
+            symlinks: SymlinkPolicy::Keep,
+            append_only: false,
+            max_file_size: None,
+            max_partial_age: None,
+        }
+    }
+}
+
+impl ReceivePolicy {
+    pub fn sanitize_entry(&self, entry: &mut srsync_proto::Entry) -> bool {
+        let mut changed = false;
+        if !self.allow_suid && entry.mode & 0o6000 != 0 {
+            entry.mode &= !0o6000;
+            changed = true;
+        }
+        if let Some(extra) = &mut entry.extra {
+            let before = extra.xattrs.len();
+            extra.xattrs.retain(|(name, _)| self.xattr_allowed(name));
+            changed |= before != extra.xattrs.len();
+        }
+        changed
+    }
+
+    pub fn xattr_allowed(&self, name: &[u8]) -> bool {
+        let Some(namespaces) = &self.xattr_namespaces else {
+            return true;
+        };
+        #[cfg(target_os = "macos")]
+        if namespaces.iter().any(|ns| ns == "user") {
+            return true;
+        }
+        namespaces.iter().any(|namespace| {
+            name.starts_with(namespace.as_bytes()) && name.get(namespace.len()) == Some(&b'.')
+        })
+    }
+
+    pub fn symlink_is_safe(&self, target: &[u8], link_path: &[u8]) -> bool {
+        if target.first() == Some(&b'/') {
+            return false;
+        }
+        let mut depth = link_path
+            .split(|byte| *byte == b'/')
+            .count()
+            .saturating_sub(1);
+        for component in target.split(|byte| *byte == b'/') {
+            match component {
+                b"" | b"." => {}
+                b".." if depth == 0 => return false,
+                b".." => depth -= 1,
+                _ => depth += 1,
+            }
+        }
+        true
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct EngineTuning {
@@ -46,6 +130,7 @@ impl Default for EngineTuning {
 pub struct SessionCtx {
     pub link: Arc<dyn Link>,
     pub options: Arc<SessionOptions>,
+    pub receive_policy: Arc<ReceivePolicy>,
     pub caps: u64,
     pub fs: Arc<dyn PlatformFs>,
     pub events: EventSink,
@@ -84,12 +169,38 @@ pub async fn run_local_sync(
     cancel: CancellationToken,
     tuning: EngineTuning,
 ) -> Result<(SideStats, SideStats), EngineError> {
+    run_local_sync_with_policy(
+        sources,
+        dest,
+        options,
+        fs,
+        events,
+        cancel,
+        tuning,
+        Arc::new(ReceivePolicy::default()),
+    )
+    .await
+}
+
+/// Run a local sync with an explicit destination receiver policy.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_local_sync_with_policy(
+    sources: Vec<SourceSpec>,
+    dest: DestSpec,
+    options: Arc<SessionOptions>,
+    fs: Arc<dyn PlatformFs>,
+    events: EventSink,
+    cancel: CancellationToken,
+    tuning: EngineTuning,
+    receive_policy: Arc<ReceivePolicy>,
+) -> Result<(SideStats, SideStats), EngineError> {
     let (link_sender, link_receiver) = MemLink::pair();
     let finish = CancellationToken::new();
 
     let sender_ctx = SessionCtx {
         link: link_sender,
         options: options.clone(),
+        receive_policy: receive_policy.clone(),
         caps: srsync_proto::caps::ALL_V1,
         fs: fs.clone(),
         events: events.clone(),
@@ -102,6 +213,7 @@ pub async fn run_local_sync(
     let receiver_ctx = SessionCtx {
         link: link_receiver,
         options,
+        receive_policy,
         caps: srsync_proto::caps::ALL_V1,
         fs,
         events,

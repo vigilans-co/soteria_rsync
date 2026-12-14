@@ -1,4 +1,6 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms, verify_tls13_signature};
@@ -53,24 +55,53 @@ pub struct AuthorizedPolicy {
 }
 
 impl AuthorizedPolicy {
-    pub fn new(keys: Arc<RwLock<Arc<AuthorizedKeys>>>, min_identity: Arc<RwLock<MinIdentity>>) -> Self {
+    pub fn new(
+        keys: Arc<RwLock<Arc<AuthorizedKeys>>>,
+        min_identity: Arc<RwLock<MinIdentity>>,
+    ) -> Self {
         Self { keys, min_identity }
     }
 }
 
 impl TrustPolicy for AuthorizedPolicy {
     fn is_trusted(&self, fp: &Fingerprint, alg: KeyAlgorithm) -> bool {
-        let min = self.min_identity.read().map(|g| *g).unwrap_or(MinIdentity::Any);
+        let min = self.min_identity.read().map(|g| *g).unwrap_or_default();
         if !min.allows(alg) {
+            audit_authorization_rejection("identity algorithm below configured minimum");
             return false;
         }
         let Ok(guard) = self.keys.read() else {
             return false;
         };
-        guard
-            .lookup(fp)
-            .map(|entry| entry.algorithm == alg)
-            .unwrap_or(false)
+        match guard.lookup(fp) {
+            Some(entry) if entry.algorithm == alg && !entry.is_expired_at(SystemTime::now()) => {
+                true
+            }
+            Some(entry) if entry.is_expired_at(SystemTime::now()) => {
+                audit_authorization_rejection("client key expired");
+                false
+            }
+            _ => {
+                audit_authorization_rejection("client key is not authorized");
+                false
+            }
+        }
+    }
+}
+
+fn audit_authorization_rejection(reason: &'static str) {
+    static LAST_AUDIT_SECOND: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let last = LAST_AUDIT_SECOND.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= 1
+        && LAST_AUDIT_SECOND
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        tracing::warn!(target: "srsync::audit", reason, "client authorization rejected");
     }
 }
 
@@ -80,6 +111,7 @@ impl TrustPolicy for AuthorizedPolicy {
 pub struct HostTrust {
     pinned: Option<Vec<(Option<KeyAlgorithm>, Fingerprint)>>,
     seen: Mutex<Option<(Fingerprint, KeyAlgorithm)>>,
+    require_pq: bool,
 }
 
 impl HostTrust {
@@ -87,6 +119,7 @@ impl HostTrust {
         Self {
             pinned: Some(entries.into_iter().map(|(a, f)| (Some(a), f)).collect()),
             seen: Mutex::new(None),
+            require_pq: false,
         }
     }
 
@@ -94,6 +127,7 @@ impl HostTrust {
         Self {
             pinned: Some(vec![(None, fp)]),
             seen: Mutex::new(None),
+            require_pq: false,
         }
     }
 
@@ -101,7 +135,13 @@ impl HostTrust {
         Self {
             pinned: None,
             seen: Mutex::new(None),
+            require_pq: false,
         }
+    }
+
+    pub fn with_require_pq(mut self, require_pq: bool) -> Self {
+        self.require_pq = require_pq;
+        self
     }
 
     pub fn is_pinned(&self) -> bool {
@@ -129,10 +169,13 @@ impl TrustPolicy for HostTrust {
         if let Ok(mut g) = self.seen.lock() {
             *g = Some((*fp, alg));
         }
+        if self.require_pq && alg != KeyAlgorithm::MlDsa65 {
+            return false;
+        }
         match &self.pinned {
-            Some(list) => list
-                .iter()
-                .any(|(opt_alg, expected_fp)| expected_fp == fp && opt_alg.is_none_or(|a| a == alg)),
+            Some(list) => list.iter().any(|(opt_alg, expected_fp)| {
+                expected_fp == fp && opt_alg.is_none_or(|a| a == alg)
+            }),
             None => true,
         }
     }

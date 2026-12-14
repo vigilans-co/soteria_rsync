@@ -29,7 +29,7 @@ pub enum EngineError {
     #[error("source or destination error: {0}")]
     PathError(String),
     #[error("interrupted")]
-    Cancelled,
+    Canceled,
 }
 
 impl EngineError {

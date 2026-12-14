@@ -85,7 +85,9 @@ pub fn format_stats_text(
 ) -> String {
     let d = compute_derived(sender, receiver, client_net, total_us);
     let verdict = attribute_bottleneck(sender, receiver, client_net, jobs);
-    format_stats_text_with(sender, receiver, client_net, total_us, &d, &verdict, dry_run)
+    format_stats_text_with(
+        sender, receiver, client_net, total_us, &d, &verdict, dry_run,
+    )
 }
 
 fn format_stats_text_with(
@@ -207,7 +209,7 @@ fn format_stats_text_with(
     // 4. Timing & CPU/Disk
     out.push_str("\nTiming & resources\n");
     out.push_str(&format!(
-        "  Wall clock:            {} (scan {}, compare {}, transfer {}, delete {}, finalise {})\n",
+        "  Wall clock:            {} (scan {}, compare {}, transfer {}, delete {}, finalize {})\n",
         fmt_duration_us(total_us),
         fmt_duration_us(sender.phases.scan_us),
         fmt_duration_us(receiver.phases.compare_us),

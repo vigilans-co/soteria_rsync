@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -23,11 +23,11 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [workspace.dependencies]
-srsync-proto = { path = "crates/srsync-proto" }
-srsync-delta = { path = "crates/srsync-delta" }
-srsync-fs = { path = "crates/srsync-fs" }
-srsync-net = { path = "crates/srsync-net" }
-srsync-engine = { path = "crates/srsync-engine" }
+srsync-proto = { version = "1.0.0", path = "crates/srsync-proto" }
+srsync-delta = { version = "1.0.0", path = "crates/srsync-delta" }
+srsync-fs = { version = "1.0.0", path = "crates/srsync-fs" }
+srsync-net = { version = "1.0.0", path = "crates/srsync-net" }
+srsync-engine = { version = "1.0.0", path = "crates/srsync-engine" }
 
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs", "log"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "logging", "prefer-post-quantum"] }
@@ -39,7 +39,7 @@ blake3 = { version = "1.8.9", features = ["rayon"] }
 fastcdc = "5.0.0"
 rayon = "1.12"
 zstd = "0.14.5"
-postcard = { version = "1.2", features = ["use-std"] }
+postcard = { version = "1.2", default-features = false, features = ["use-std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 clap = { version = "4.6", features = ["derive"] }

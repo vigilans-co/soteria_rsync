@@ -1,15 +1,15 @@
+#[cfg(target_os = "linux")]
+use std::ffi::CString;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::Path;
 
-use rustix::fs::{
-    AtFlags, FileType, Gid, Mode, OFlags, RawMode, Timestamps, Uid,
-};
+use rustix::fs::{AtFlags, FileType, Gid, Mode, OFlags, RawMode, Timestamps, Uid};
 use rustix::io::Errno;
-pub use srsync_proto::{
-    EntryKind, MAX_DEPTH, MAX_NAME, Timestamp, split_relative, validate_name,
-};
+pub use srsync_proto::{EntryKind, MAX_DEPTH, MAX_NAME, Timestamp, split_relative, validate_name};
 
 #[derive(Debug, Clone, Copy)]
 pub struct RawStat {
@@ -99,18 +99,18 @@ impl SafeRoot {
         let mut cur = self.root.try_clone()?;
         for name in rel {
             validate_name(name)?;
-            cur = match rustix::fs::openat(&cur, *name, dir_flags(), Mode::empty()) {
+            cur = match open_dir_component(cur.as_fd(), name) {
                 Ok(fd) => fd,
-                Err(Errno::NOENT) if create.is_some() => {
+                Err(e) if e.kind() == io::ErrorKind::NotFound && create.is_some() => {
                     let mode = Mode::from_raw_mode(create.unwrap_or(0o700) as RawMode);
                     match rustix::fs::mkdirat(&cur, *name, mode) {
                         Ok(()) | Err(Errno::EXIST) => {}
                         Err(e) => return Err(e.into()),
                     }
-                    rustix::fs::openat(&cur, *name, dir_flags(), Mode::empty())?
+                    open_dir_component(cur.as_fd(), name)?
                 }
                 // ENOTDIR / ELOOP: a symlink or a file is in the way. Never a redirect.
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(e),
             };
         }
         Ok(cur)
@@ -152,19 +152,58 @@ impl SafeRoot {
                 prefix.push(b'/');
             }
             prefix.extend_from_slice(name);
-            match rustix::fs::openat(&cur, name, dir_flags(), Mode::empty()) {
+            match open_dir_component(cur.as_fd(), name) {
                 Ok(fd) => cur = fd,
                 Err(e) => {
-                    let is_link = matches!(e, Errno::NOTDIR | Errno::LOOP)
-                        && rustix::fs::statat(&cur, name, AtFlags::SYMLINK_NOFOLLOW)
-                            .map(|st| stat_to_raw(&st).kind == EntryKind::Symlink)
-                            .unwrap_or(false);
-                    return Some((prefix, is_link, e.into()));
+                    let is_link = matches!(
+                        e.raw_os_error(),
+                        Some(libc::ENOTDIR) | Some(libc::ELOOP) | Some(libc::EXDEV)
+                    ) && rustix::fs::statat(&cur, name, AtFlags::SYMLINK_NOFOLLOW)
+                        .map(|st| stat_to_raw(&st).kind == EntryKind::Symlink)
+                        .unwrap_or(false);
+                    return Some((prefix, is_link, e));
                 }
             }
         }
         None
     }
+}
+
+fn open_dir_component(dir: BorrowedFd<'_>, name: &[u8]) -> io::Result<OwnedFd> {
+    #[cfg(target_os = "linux")]
+    {
+        let path = CString::new(name).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "directory name contains NUL")
+        })?;
+        // SAFETY: `open_how` contains only integer fields, for which zero is a valid value.
+        let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+        how.flags =
+            (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64;
+        how.resolve = 0x08 | 0x04 | 0x02;
+        // SAFETY: `dir` is a live directory descriptor, `path` is NUL-terminated, and `how`
+        // points to a fully initialized `open_how` for the duration of the syscall.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                dir.as_raw_fd(),
+                path.as_ptr(),
+                &how,
+                std::mem::size_of::<libc::open_how>(),
+            )
+        };
+        if result >= 0 {
+            // SAFETY: successful `openat2` returns a new owned file descriptor.
+            return Ok(unsafe { OwnedFd::from_raw_fd(result as libc::c_int) });
+        }
+        let error = io::Error::last_os_error();
+        if !matches!(
+            error.raw_os_error(),
+            Some(libc::ENOSYS) | Some(libc::EPERM) | Some(libc::EINVAL) | Some(libc::E2BIG)
+        ) {
+            return Err(error);
+        }
+    }
+    Ok(rustix::fs::openat(dir, name, dir_flags(), Mode::empty())?)
 }
 
 pub fn open_dir_at(dir: BorrowedFd<'_>, name: &[u8]) -> io::Result<OwnedFd> {
@@ -320,11 +359,7 @@ pub fn futimens(fd: BorrowedFd<'_>, mtime: Timestamp) -> io::Result<()> {
     Ok(rustix::fs::futimens(fd, &to_timestamps(mtime))?)
 }
 
-pub fn utimens_at_nofollow(
-    dir: BorrowedFd<'_>,
-    name: &[u8],
-    mtime: Timestamp,
-) -> io::Result<()> {
+pub fn utimens_at_nofollow(dir: BorrowedFd<'_>, name: &[u8], mtime: Timestamp) -> io::Result<()> {
     validate_name(name)?;
     Ok(rustix::fs::utimensat(
         dir,
@@ -349,7 +384,9 @@ pub fn remove_dir_tree(
         return Ok(());
     }
     if st.dev != root_dev {
-        return Err(io::Error::other("refusing to cross mount point during delete"));
+        return Err(io::Error::other(
+            "refusing to cross mount point during delete",
+        ));
     }
     let child_fd = open_dir_at(dir, name)?;
     let mut entries = Vec::new();
@@ -364,7 +401,13 @@ pub fn remove_dir_tree(
         entries.push(n.to_vec());
     }
     for sub in entries {
-        remove_dir_tree(child_fd.as_fd(), &sub, root_dev, deleted_files, deleted_dirs)?;
+        remove_dir_tree(
+            child_fd.as_fd(),
+            &sub,
+            root_dev,
+            deleted_files,
+            deleted_dirs,
+        )?;
     }
     drop(child_fd);
     unlink_at(dir, name, true)?;

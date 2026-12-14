@@ -70,12 +70,7 @@ impl FileTable {
         }
     }
 
-    pub fn register_dir(
-        &self,
-        id: FileId,
-        parent: Option<FileId>,
-        name: Vec<u8>,
-    ) {
+    pub fn register_dir(&self, id: FileId, parent: Option<FileId>, name: Vec<u8>) {
         if let Ok(mut g) = self.dirs.write() {
             g.insert(
                 id,
@@ -262,7 +257,9 @@ pub async fn run_sender(
         let res = pump_out(list_slab_rx, &mut list_stream, None).await;
         match res {
             Ok(bytes) => {
-                stats_list.xfer_list_bytes.fetch_add(bytes, Ordering::Relaxed);
+                stats_list
+                    .xfer_list_bytes
+                    .fetch_add(bytes, Ordering::Relaxed);
                 let _ = list_stream.shutdown().await;
                 Ok(())
             }
@@ -292,8 +289,14 @@ pub async fn run_sender(
     });
 
     // Concurrently accept transfer streams until finish or cancel.
-    let limiter = ctx.options.bwlimit.filter(|&b| b > 0).map(|b| Arc::new(RateLimiter::new(b)));
-    let sem = Arc::new(Semaphore::new(ctx.tuning.max_transfer_streams.max(1) as usize));
+    let limiter = ctx
+        .options
+        .bwlimit
+        .filter(|&b| b > 0)
+        .map(|b| Arc::new(RateLimiter::new(b)));
+    let sem = Arc::new(Semaphore::new(
+        ctx.tuning.max_transfer_streams.max(1) as usize
+    ));
     let mut active_transfers = tokio::task::JoinSet::new();
     let mut transfer_started: Option<Instant> = None;
 
@@ -315,7 +318,7 @@ pub async fn run_sender(
                     break;
                 }
                 if ctx.cancel.is_cancelled() {
-                    return Err(EngineError::Cancelled);
+                    return Err(EngineError::Canceled);
                 }
                 // Check if walk failed first
                 return Err(EngineError::Link(e));
@@ -397,7 +400,7 @@ pub async fn run_sender(
     }
 
     if ctx.cancel.is_cancelled() {
-        return Err(EngineError::Cancelled);
+        return Err(EngineError::Canceled);
     }
 
     Ok(ctx
@@ -480,7 +483,7 @@ fn run_walk_and_encode(
 
     for (src_idx, spec) in sources.iter().enumerate() {
         if ctx.cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
+            return Err(EngineError::Canceled);
         }
         let loc = spec.root.locate(&spec.path, None).map_err(|e| {
             let msg = format_walk_err(spec, &e);
@@ -531,10 +534,7 @@ fn run_walk_and_encode(
                 match kind {
                     EntryKind::Dir if spec.trailing_slash => {
                         let fd = open_dir_at(parent.as_fd(), &name).map_err(|e| {
-                            EngineError::PathError(format!(
-                                "{}: {e}",
-                                escape_display(&spec.path)
-                            ))
+                            EngineError::PathError(format!("{}: {e}", escape_display(&spec.path)))
                         })?;
                         let st = fstat(fd.as_fd()).map_err(|e| EngineError::Io {
                             op: "fstat",
@@ -661,9 +661,15 @@ fn run_walk_and_encode(
         .send(ListOutItem::Frame(ListFrame::Begin {
             root: root_entry_meta,
         }))
-        .map_err(|_| EngineError::Cancelled)?;
+        .map_err(|_| EngineError::Canceled)?;
     if let Some(ref root_e) = root_id_slice {
-        emit_id_map_if_needed(&ctx, &id_cache, &state, &metered_tx, std::slice::from_ref(root_e))?;
+        emit_id_map_if_needed(
+            &ctx,
+            &id_cache,
+            &state,
+            &metered_tx,
+            std::slice::from_ref(root_e),
+        )?;
     }
 
     // Sort root entries by name bytes and emit root DirListing(s).
@@ -686,7 +692,7 @@ fn run_walk_and_encode(
                 entries: Vec::new(),
                 last: true,
             })))
-            .map_err(|_| EngineError::Cancelled)?;
+            .map_err(|_| EngineError::Canceled)?;
     } else {
         let mut idx = 0usize;
         while idx < total_root {
@@ -746,7 +752,7 @@ fn run_walk_and_encode(
                     entries,
                     last: is_last,
                 })))
-                .map_err(|_| EngineError::Cancelled)?;
+                .map_err(|_| EngineError::Canceled)?;
             idx = end;
         }
     }
@@ -909,7 +915,7 @@ fn run_walk_and_encode(
                         entries: Vec::new(),
                         last: true,
                     })))
-                    .map_err(|_| EngineError::Cancelled)?;
+                    .map_err(|_| EngineError::Canceled)?;
             } else {
                 let mut offset = 0usize;
                 while offset < entries.len() {
@@ -924,7 +930,7 @@ fn run_walk_and_encode(
                             entries: slice,
                             last: is_last,
                         })))
-                        .map_err(|_| EngineError::Cancelled)?;
+                        .map_err(|_| EngineError::Canceled)?;
                     offset = end;
                 }
             }
@@ -999,15 +1005,7 @@ fn collect_dir_into_root(
             continue;
         }
         let extra = build_entry_extra(
-            ctx,
-            dir_fd,
-            &raw.name,
-            raw.kind,
-            raw.dev,
-            raw.ino,
-            raw.nlink,
-            None,
-            state,
+            ctx, dir_fd, &raw.name, raw.kind, raw.dev, raw.ino, raw.nlink, None, state,
         );
         let recurse = raw.kind == EntryKind::Dir
             && ctx.options.recursive
@@ -1143,7 +1141,7 @@ fn emit_id_map_if_needed(
             users: new_users,
             groups: new_groups,
         }))
-        .map_err(|_| EngineError::Cancelled)?;
+        .map_err(|_| EngineError::Canceled)?;
     }
     Ok(())
 }
@@ -1221,7 +1219,9 @@ async fn serve_transfer_stream(
         RequestFrame::Batch { files } => {
             if files.len() > MAX_BATCH_FILES {
                 send_s.reset(2);
-                return Err(EngineError::Protocol("batch exceeds MAX_BATCH_FILES".into()));
+                return Err(EngineError::Protocol(
+                    "batch exceeds MAX_BATCH_FILES".into(),
+                ));
             }
             expect_request_end(&mut recv_s, &mut scratch).await?;
             ParsedRequest::Batch(files)
@@ -1262,7 +1262,9 @@ async fn serve_transfer_stream(
                     RequestFrame::RequestEnd => break,
                     _ => {
                         send_s.reset(2);
-                        return Err(EngineError::Protocol("unexpected frame in delta request".into()));
+                        return Err(EngineError::Protocol(
+                            "unexpected frame in delta request".into(),
+                        ));
                     }
                 }
             }
@@ -1273,12 +1275,17 @@ async fn serve_transfer_stream(
         }
         _ => {
             send_s.reset(2);
-            return Err(EngineError::Protocol("unexpected initial request frame".into()));
+            return Err(EngineError::Protocol(
+                "unexpected initial request frame".into(),
+            ));
         }
     };
 
     // Determine compression for this response stream.
-    let compress_level = ctx.options.compress_level.filter(|_| (ctx.caps & caps::ZSTD) != 0);
+    let compress_level = ctx
+        .options
+        .compress_level
+        .filter(|_| (ctx.caps & caps::ZSTD) != 0);
     let use_zstd = match (&req, compress_level) {
         (_, None) => false,
         (ParsedRequest::Batch(_), Some(_)) => true,
@@ -1397,7 +1404,10 @@ fn open_source_file(
     fs: &dyn PlatformFs,
 ) -> Result<(File, srsync_fs::RawStat), (FileErrorKind, String)> {
     let Some(resolved) = table.resolve(fid) else {
-        return Err((FileErrorKind::NotAFile, format!("unknown FileId({})", fid.0)));
+        return Err((
+            FileErrorKind::NotAFile,
+            format!("unknown FileId({})", fid.0),
+        ));
     };
     if resolved.kind != EntryKind::File {
         return Err((FileErrorKind::NotAFile, "not a regular file".into()));
@@ -1406,7 +1416,10 @@ fn open_source_file(
         return Err((FileErrorKind::NotAFile, "empty source path".into()));
     };
     let parent_refs: Vec<&[u8]> = parents.iter().map(Vec::as_slice).collect();
-    let dir_fd = resolved.root.open_dir(&parent_refs, None).map_err(classify_fs_err)?;
+    let dir_fd = resolved
+        .root
+        .open_dir(&parent_refs, None)
+        .map_err(classify_fs_err)?;
     let file = open_file_ro(dir_fd.as_fd(), leaf).map_err(classify_fs_err)?;
     let st = fstat(file.as_fd()).map_err(classify_fs_err)?;
     if st.kind != EntryKind::File {
@@ -1452,7 +1465,14 @@ fn send_whole_file<W: Write>(
         let t_read = Instant::now();
         if let Err(e) = file.read_to_end(&mut buf) {
             let (kind, message) = classify_fs_err(e);
-            return write_frame(w, &TransferFrame::FileError { file: fid, kind, message });
+            return write_frame(
+                w,
+                &TransferFrame::FileError {
+                    file: fid,
+                    kind,
+                    message,
+                },
+            );
         }
         ctx.stats
             .disk_read_bytes
@@ -1527,7 +1547,14 @@ fn send_whole_file<W: Write>(
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
                 let (kind, message) = classify_fs_err(e);
-                return write_frame(w, &TransferFrame::FileError { file: fid, kind, message });
+                return write_frame(
+                    w,
+                    &TransferFrame::FileError {
+                        file: fid,
+                        kind,
+                        message,
+                    },
+                );
             }
         };
         ctx.stats
@@ -1557,8 +1584,9 @@ fn send_whole_file<W: Write>(
     }
 
     let st_after = fstat(file.as_fd()).unwrap_or(st_before);
-    let changed_during_read =
-        st_after.size != st_before.size || st_after.mtime != st_before.mtime || total != st_before.size;
+    let changed_during_read = st_after.size != st_before.size
+        || st_after.mtime != st_before.mtime
+        || total != st_before.size;
     let hash = hasher.finalize();
     write_frame(
         w,
@@ -1612,7 +1640,14 @@ fn send_delta_file<W: Write>(
             basis,
             first,
             count,
-        } => write_frame(w, &TransferFrame::Copy { basis, first, count }),
+        } => write_frame(
+            w,
+            &TransferFrame::Copy {
+                basis,
+                first,
+                count,
+            },
+        ),
         DeltaOpRef::Data(slice) => {
             for part in slice.chunks(MAX_DATA) {
                 write_frame(

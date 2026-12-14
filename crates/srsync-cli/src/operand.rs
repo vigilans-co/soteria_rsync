@@ -135,7 +135,10 @@ fn split_remote(b: &[u8]) -> Result<Option<SplitRemote<'_>>, OperandError> {
     }
 }
 
-fn split_colon_host<'a>(host: &[u8], rest: &'a [u8]) -> Result<(String, Option<u16>, &'a [u8]), OperandError> {
+fn split_colon_host<'a>(
+    host: &[u8],
+    rest: &'a [u8],
+) -> Result<(String, Option<u16>, &'a [u8]), OperandError> {
     if host.is_empty() {
         return Err(OperandError("empty host name before ':'".into()));
     }
@@ -222,7 +225,11 @@ fn parse_module_and_path(rest: &[u8]) -> Result<(String, Vec<u8>, bool), Operand
         path.extend_from_slice(c);
     }
     // Empty path inside a module always means the module root itself.
-    let trailing_slash = if path.is_empty() { true } else { trailing_slash };
+    let trailing_slash = if path.is_empty() {
+        true
+    } else {
+        trailing_slash
+    };
     Ok((module, path, trailing_slash))
 }
 
@@ -333,9 +340,7 @@ pub fn build_sync_plan(raw_operands: &[std::ffi::OsString]) -> Result<SyncPlan, 
         for (idx, s) in sources.into_iter().enumerate() {
             match s {
                 Operand::Local { .. } => {
-                    return Err(OperandError(
-                        "cannot mix local and remote sources".into(),
-                    ));
+                    return Err(OperandError("cannot mix local and remote sources".into()));
                 }
                 Operand::Remote {
                     host: h,

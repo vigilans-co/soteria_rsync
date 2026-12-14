@@ -174,7 +174,11 @@ impl EventSink {
         )
     }
 
-    pub fn with_shared(level: EventLevel, tx: mpsc::Sender<Event>, counters: Arc<Counters>) -> Self {
+    pub fn with_shared(
+        level: EventLevel,
+        tx: mpsc::Sender<Event>,
+        counters: Arc<Counters>,
+    ) -> Self {
         Self {
             level,
             tx,

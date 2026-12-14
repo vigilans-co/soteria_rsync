@@ -1,5 +1,5 @@
 [Unit]
-Description=srsync daemon (QUIC + post-quantum file synchronisation)
+Description=srsync daemon (QUIC + post-quantum file synchronization)
 After=network-online.target
 Wants=network-online.target
 
@@ -13,6 +13,11 @@ Restart=on-failure
 RestartSec=2
 LimitNOFILE=65536
 NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LimitCORE=0
+UMask=0077
+CapabilityBoundingSet=
+AmbientCapabilities=
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
@@ -20,11 +25,19 @@ PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=yes
+RestrictRealtime=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
 # One line per writable module path:
 ReadWritePaths=/srv/backup
 

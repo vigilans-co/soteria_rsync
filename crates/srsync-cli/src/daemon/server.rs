@@ -1,7 +1,8 @@
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use srsync_engine::{
     CancellationToken, DestSpec, EngineTuning, EventSink, SessionCtx, SourceSpec, StatsCollector,
@@ -13,15 +14,18 @@ use srsync_net::{
     peer_info, server_config,
 };
 use srsync_proto::{
-    Abort, AbortCode, Control, Direction, EventFrame, EventLevel, HELLO_DEADLINE, HelloAck, Link,
-    MIN_PROTOCOL, PROTOCOL_VERSION, caps, read_frame_async, stream_kind, write_frame_async,
+    Abort, AbortCode, Control, Direction, EventFrame, EventLevel, HelloAck, Link, MIN_PROTOCOL,
+    PROTOCOL_VERSION, caps, read_frame_async, stream_kind, write_frame_async,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::cli::ServeArgs;
 use crate::daemon::authorize::{authorize, visible_modules};
 use crate::daemon::config::{ValidatedDaemonConfig, load_and_validate_daemon_config};
 use crate::exit::CliError;
+
+const HELLO_DEADLINE: Duration = Duration::from_secs(15);
 
 struct RunningSession {
     key_name: String,
@@ -38,6 +42,68 @@ pub struct DaemonState {
     active_sessions: Mutex<HashMap<u64, RunningSession>>,
     per_key_count: Mutex<HashMap<String, usize>>,
     next_session_id: std::sync::atomic::AtomicU64,
+    handshake_slots: RwLock<Arc<Semaphore>>,
+    ip_buckets: Mutex<HashMap<IpAddr, IpBucket>>,
+}
+
+struct IpBucket {
+    tokens: f64,
+    updated: Instant,
+}
+
+impl IpBucket {
+    fn take(&mut self, now: Instant, rate: usize, burst: usize) -> bool {
+        self.tokens = (self.tokens + now.duration_since(self.updated).as_secs_f64() * rate as f64)
+            .min(burst as f64);
+        self.updated = now;
+        if self.tokens < 1.0 {
+            return false;
+        }
+        self.tokens -= 1.0;
+        true
+    }
+}
+
+fn audit_handshake_failure(reason: &'static str) {
+    static LAST_AUDIT_SECOND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let last = LAST_AUDIT_SECOND.load(std::sync::atomic::Ordering::Relaxed);
+    if now.saturating_sub(last) >= 1
+        && LAST_AUDIT_SECOND
+            .compare_exchange(
+                last,
+                now,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_ok()
+    {
+        tracing::warn!(target: "srsync::audit", reason, "connection rejected");
+    }
+}
+
+impl DaemonState {
+    fn allow_ip(&self, ip: IpAddr, rate: usize, burst: usize) -> bool {
+        let Ok(mut buckets) = self.ip_buckets.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        if buckets.len() >= 4096 && !buckets.contains_key(&ip) {
+            buckets
+                .retain(|_, bucket| now.duration_since(bucket.updated) < Duration::from_secs(1800));
+            if buckets.len() >= 4096 {
+                return false;
+            }
+        }
+        let bucket = buckets.entry(ip).or_insert(IpBucket {
+            tokens: burst as f64,
+            updated: now,
+        });
+        bucket.take(now, rate, burst)
+    }
 }
 
 impl DaemonState {
@@ -79,11 +145,8 @@ impl DaemonState {
 }
 
 pub async fn run_serve(args: ServeArgs) -> Result<(), CliError> {
-    let (validated, identity, ak) = load_and_validate_daemon_config(
-        &args.config,
-        args.listen.as_deref(),
-        args.port,
-    )?;
+    let (validated, identity, ak) =
+        load_and_validate_daemon_config(&args.config, args.listen.as_deref(), args.port)?;
 
     for w in &validated.warnings {
         eprintln!("warning: {w}");
@@ -116,6 +179,7 @@ pub async fn run_serve(args: ServeArgs) -> Result<(), CliError> {
         .map_err(|e| CliError::config(format!("cannot bind {}: {e}", validated.listen)))?;
     let local_addr = endpoint.local_addr().unwrap_or(validated.listen);
 
+    let handshake_limit = validated.max_handshakes;
     let state = Arc::new(DaemonState {
         cfg: RwLock::new(Arc::new(validated.clone())),
         authorized: ak_lock,
@@ -123,6 +187,8 @@ pub async fn run_serve(args: ServeArgs) -> Result<(), CliError> {
         active_sessions: Mutex::new(HashMap::new()),
         per_key_count: Mutex::new(HashMap::new()),
         next_session_id: std::sync::atomic::AtomicU64::new(1),
+        handshake_slots: RwLock::new(Arc::new(Semaphore::new(handshake_limit))),
+        ip_buckets: Mutex::new(HashMap::new()),
     });
 
     tracing::info!(
@@ -159,8 +225,7 @@ pub async fn run_daemon_loop(
     let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
     let mut sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-    let mut sigint =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
 
     let mut active_tasks = tokio::task::JoinSet::new();
 
@@ -208,6 +273,9 @@ pub async fn run_daemon_loop(
                     port_override,
                 ) {
                     Ok((new_cfg, _id, new_ak)) => {
+                        if let Ok(mut slots) = state.handshake_slots.write() {
+                            *slots = Arc::new(Semaphore::new(new_cfg.max_handshakes));
+                        }
                         if let Ok(mut g) = state.cfg.write() {
                             *g = Arc::new(new_cfg.clone());
                         }
@@ -243,21 +311,44 @@ pub async fn run_daemon_loop(
             continue;
         }
 
+        let cfg = match state.cfg.read() {
+            Ok(config) => config.clone(),
+            Err(_) => continue,
+        };
+        if !state.allow_ip(inc.remote_address().ip(), cfg.per_ip_rate, cfg.per_ip_burst) {
+            audit_handshake_failure("per-IP rate limit exceeded");
+            continue;
+        }
+        let handshake_slots = match state.handshake_slots.read() {
+            Ok(slots) => slots.clone(),
+            Err(_) => continue,
+        };
+        let handshake_permit = match handshake_slots.try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                audit_handshake_failure("handshake concurrency limit reached");
+                continue;
+            }
+        };
+
         let st = state.clone();
         let srv_fp = server_fp;
         active_tasks.spawn(async move {
             if let Ok(conn) = inc.await {
-                handle_connection(conn, st, srv_fp).await;
+                handle_connection(conn, st, srv_fp, handshake_permit).await;
+            } else {
+                audit_handshake_failure("QUIC handshake failed");
             }
         });
     }
 
     let _ = sd_notify::notify(&[sd_notify::NotifyState::Stopping]);
     // Graceful drain up to 30 seconds (§13.4).
-    let drain = async {
-        while active_tasks.join_next().await.is_some() {}
-    };
-    if tokio::time::timeout(Duration::from_secs(30), drain).await.is_err() {
+    let drain = async { while active_tasks.join_next().await.is_some() {} };
+    if tokio::time::timeout(Duration::from_secs(30), drain)
+        .await
+        .is_err()
+    {
         tracing::warn!(target: "srsync::daemon", "drain timeout expired; cancelling remaining sessions");
         if let Ok(sessions) = state.active_sessions.lock() {
             for s in sessions.values() {
@@ -282,6 +373,7 @@ pub fn create_daemon_state(
     let ak_lock = Arc::new(RwLock::new(Arc::new(ak)));
     let min_id_lock = Arc::new(RwLock::new(cfg.min_identity));
     let policy = Arc::new(AuthorizedPolicy::new(ak_lock.clone(), min_id_lock.clone()));
+    let handshake_limit = cfg.max_handshakes;
     let state = Arc::new(DaemonState {
         cfg: RwLock::new(Arc::new(cfg)),
         authorized: ak_lock,
@@ -289,6 +381,8 @@ pub fn create_daemon_state(
         active_sessions: Mutex::new(HashMap::new()),
         per_key_count: Mutex::new(HashMap::new()),
         next_session_id: std::sync::atomic::AtomicU64::new(1),
+        handshake_slots: RwLock::new(Arc::new(Semaphore::new(handshake_limit))),
+        ip_buckets: Mutex::new(HashMap::new()),
     });
     (state, policy)
 }
@@ -297,6 +391,7 @@ async fn handle_connection(
     conn: quinn::Connection,
     state: Arc<DaemonState>,
     server_fp: Fingerprint,
+    handshake_permit: OwnedSemaphorePermit,
 ) {
     let (peer_fp, _peer_alg) = match peer_info(&conn) {
         Ok(info) => info,
@@ -324,6 +419,35 @@ async fn handle_connection(
         Ok(g) => g.clone(),
         Err(_) => return,
     };
+    let sid = state
+        .next_session_id
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let limit_exceeded = {
+        let mut counts = match state.per_key_count.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let total: usize = counts.values().sum();
+        let key_count = counts.get(&key_name).copied().unwrap_or(0);
+        if total >= cfg.max_sessions || key_count >= cfg.max_sessions_per_key {
+            true
+        } else {
+            *counts.entry(key_name.clone()).or_insert(0) += 1;
+            false
+        }
+    };
+    if limit_exceeded {
+        audit_handshake_failure("authenticated session limit exceeded");
+        conn.close(5u32.into(), b"session limit exceeded");
+        return;
+    }
+    let _key_guard = KeyCountGuard {
+        state: state.clone(),
+        key_name: key_name.clone(),
+        session_id: sid,
+    };
+    drop(handshake_permit);
+    tracing::info!(target: "srsync::audit", key = %key_name, session_id = sid, "authenticated session started");
 
     let link = Arc::new(QuicLink::new(
         conn.clone(),
@@ -334,14 +458,14 @@ async fn handle_connection(
     ));
 
     // Accept the Control stream within HELLO_DEADLINE.
-    let (mut ctrl_w, mut ctrl_r) = match tokio::time::timeout(HELLO_DEADLINE, link.accept_bi()).await
-    {
-        Ok(Ok(pair)) => pair,
-        _ => {
-            link.close(2, "control timeout");
-            return;
-        }
-    };
+    let (mut ctrl_w, mut ctrl_r) =
+        match tokio::time::timeout(HELLO_DEADLINE, link.accept_bi()).await {
+            Ok(Ok(pair)) => pair,
+            _ => {
+                link.close(2, "control timeout");
+                return;
+            }
+        };
     let mut kind = [0u8; 1];
     if tokio::time::timeout(HELLO_DEADLINE, ctrl_r.read_exact(&mut kind))
         .await
@@ -355,21 +479,20 @@ async fn handle_connection(
     }
 
     let mut scratch = Vec::new();
-    let first: Control = match tokio::time::timeout(
-        HELLO_DEADLINE,
-        read_frame_async(&mut ctrl_r, &mut scratch),
-    )
-    .await
-    {
-        Ok(Ok(Some(msg))) => msg,
-        _ => {
-            link.close(2, "hello timeout");
-            return;
-        }
-    };
+    let first: Control =
+        match tokio::time::timeout(HELLO_DEADLINE, read_frame_async(&mut ctrl_r, &mut scratch))
+            .await
+        {
+            Ok(Ok(Some(msg))) => msg,
+            _ => {
+                link.close(2, "hello timeout");
+                return;
+            }
+        };
 
     match first {
         Control::ListModules => {
+            tracing::info!(target: "srsync::audit", key = %key_name, session_id = sid, "module list requested");
             let mods = visible_modules(&cfg, &key_name);
             let _ = write_frame_async(&mut ctrl_w, &Control::Modules(mods)).await;
             let _ = ctrl_w.shutdown().await;
@@ -391,42 +514,6 @@ async fn handle_connection(
                 return;
             }
 
-            // Enforce max_sessions and max_sessions_per_key.
-            let sid = state
-                .next_session_id
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let limit_exceeded = {
-                let mut counts = match state.per_key_count.lock() {
-                    Ok(g) => g,
-                    Err(_) => return,
-                };
-                let total: usize = counts.values().sum();
-                let key_cnt = counts.get(&key_name).copied().unwrap_or(0);
-                if total >= cfg.max_sessions || key_cnt >= cfg.max_sessions_per_key {
-                    true
-                } else {
-                    *counts.entry(key_name.clone()).or_insert(0) += 1;
-                    false
-                }
-            };
-            if limit_exceeded {
-                let _ = write_frame_async(
-                    &mut ctrl_w,
-                    &Control::Abort(Abort {
-                        code: AbortCode::Limit,
-                        message: "session limit exceeded".into(),
-                    }),
-                )
-                .await;
-                let _ = ctrl_w.shutdown().await;
-                return;
-            }
-            let _key_guard = KeyCountGuard {
-                state: state.clone(),
-                key_name: key_name.clone(),
-                session_id: sid,
-            };
-
             let grant = match authorize(&cfg, &key_name, &hello) {
                 Ok(g) => g,
                 Err(pe) => {
@@ -443,6 +530,14 @@ async fn handle_connection(
                     return;
                 }
             };
+            tracing::info!(
+                target: "srsync::audit",
+                key = %key_name,
+                module = %grant.module_name,
+                session_id = sid,
+                direction = ?hello.direction,
+                "sync session authorized"
+            );
 
             let cancel = CancellationToken::new();
             let finish = CancellationToken::new();
@@ -483,6 +578,7 @@ async fn handle_connection(
             let mut opts = hello.options.clone();
             opts.bwlimit = grant.bwlimit;
             opts.jobs = grant.max_streams;
+            opts.max_delete = grant.max_delete;
             let (event_sink, mut event_rx) = EventSink::new(hello.event_level);
             let ev_counters = event_sink.counters.clone();
             let emit_progress = hello.event_level >= EventLevel::Progress;
@@ -546,6 +642,7 @@ async fn handle_connection(
             let ctx = SessionCtx {
                 link: link.clone(),
                 options: Arc::new(opts),
+                receive_policy: Arc::new(grant.receive_policy.clone()),
                 caps: neg_caps,
                 fs: platform(),
                 events: event_sink,
@@ -690,8 +787,11 @@ async fn handle_connection(
                             .await;
                         }
                         _ => {
-                            let _ = write_frame_async(&mut ctrl_w, &Control::FinishedAck(Box::default()))
-                                .await;
+                            let _ = write_frame_async(
+                                &mut ctrl_w,
+                                &Control::FinishedAck(Box::default()),
+                            )
+                            .await;
                         }
                     }
                 }
@@ -733,5 +833,194 @@ impl Drop for KeyCountGuard {
                 c.remove(&self.key_name);
             }
         }
+        tracing::info!(
+            target: "srsync::audit",
+            key = %self.key_name,
+            session_id = self.session_id,
+            "authenticated session ended"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::{DaemonState, IpBucket, KeyCountGuard, RunningSession, audit_handshake_failure};
+    use crate::daemon::config::{ValidatedDaemonConfig, ValidatedModule};
+    use srsync_engine::{CancellationToken, ReceivePolicy};
+    use srsync_net::{AuthorizedKeys, Congestion, Identity, KeyAlgorithm, MinIdentity};
+    use std::collections::{HashMap, HashSet};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex, RwLock};
+    use std::time::{Duration, Instant};
+    use tokio::sync::Semaphore;
+
+    fn test_config(module_path: PathBuf) -> ValidatedDaemonConfig {
+        ValidatedDaemonConfig {
+            listen: "127.0.0.1:8730".parse::<SocketAddr>().unwrap(),
+            host_key_path: PathBuf::from("host.key"),
+            authorized_keys_path: PathBuf::from("authorized_keys"),
+            min_identity: MinIdentity::Any,
+            congestion: Congestion::Cubic,
+            max_sessions: 8,
+            max_sessions_per_key: 4,
+            max_streams_per_session: 8,
+            idle_timeout: Duration::from_secs(60),
+            max_bw_per_session: None,
+            max_handshakes: 4,
+            per_ip_rate: 10,
+            per_ip_burst: 10,
+            modules: vec![ValidatedModule {
+                name: "backup".into(),
+                path: module_path,
+                comment: String::new(),
+                read_only: false,
+                allow_delete: false,
+                allow: HashSet::from(["alice".into()]),
+                max_bw: None,
+                receive_policy: ReceivePolicy::default(),
+                max_delete: None,
+            }],
+            warnings: Vec::new(),
+        }
+    }
+
+    fn test_state(cfg: ValidatedDaemonConfig, authorized: AuthorizedKeys) -> Arc<DaemonState> {
+        Arc::new(DaemonState {
+            cfg: RwLock::new(Arc::new(cfg)),
+            authorized: Arc::new(RwLock::new(Arc::new(authorized))),
+            min_identity: Arc::new(RwLock::new(MinIdentity::Any)),
+            active_sessions: Mutex::new(HashMap::new()),
+            per_key_count: Mutex::new(HashMap::new()),
+            next_session_id: std::sync::atomic::AtomicU64::new(1),
+            handshake_slots: RwLock::new(Arc::new(Semaphore::new(4))),
+            ip_buckets: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn authorized_test_key() -> (Identity, AuthorizedKeys) {
+        let identity = Identity::generate(KeyAlgorithm::Ed25519).unwrap();
+        let key = AuthorizedKeys::parse(
+            &identity.public_line("alice"),
+            std::path::Path::new("authorized_keys"),
+        )
+        .unwrap();
+        (identity, key)
+    }
+
+    fn insert_session(
+        state: &DaemonState,
+        id: u64,
+        fingerprint: srsync_net::Fingerprint,
+        module_path: PathBuf,
+        cancel: CancellationToken,
+    ) {
+        state.active_sessions.lock().unwrap().insert(
+            id,
+            RunningSession {
+                key_name: "alice".into(),
+                fingerprint,
+                module_name: "backup".into(),
+                module_path,
+                cancel,
+            },
+        );
+    }
+
+    #[test]
+    fn per_ip_bucket_enforces_burst_and_refills_at_configured_rate() {
+        let start = Instant::now();
+        let mut bucket = IpBucket {
+            tokens: 2.0,
+            updated: start,
+        };
+        assert!(bucket.take(start, 1, 2));
+        assert!(bucket.take(start, 1, 2));
+        assert!(!bucket.take(start, 1, 2));
+        assert!(bucket.take(start + Duration::from_secs(1), 1, 2));
+        assert!(!bucket.take(start + Duration::from_secs(1), 1, 2));
+    }
+
+    #[test]
+    fn daemon_allow_ip_enforces_burst_per_address() {
+        let state = test_state(
+            test_config(PathBuf::from("/srv/backup")),
+            AuthorizedKeys::default(),
+        );
+        let client_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        assert!(state.allow_ip(client_ip, 1, 1));
+        assert!(!state.allow_ip(client_ip, 1, 1));
+        assert!(state.allow_ip(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 1, 1));
+    }
+
+    #[test]
+    fn recheck_sessions_keeps_valid_access_and_cancels_revoked_keys_or_changed_paths() {
+        let module_path = PathBuf::from("/srv/backup");
+        let (identity, authorized) = authorized_test_key();
+        let state = test_state(test_config(module_path.clone()), authorized);
+        let valid_cancel = CancellationToken::new();
+        insert_session(
+            &state,
+            1,
+            identity.fingerprint(),
+            module_path.clone(),
+            valid_cancel.clone(),
+        );
+        state.recheck_sessions();
+        assert!(!valid_cancel.is_cancelled());
+
+        *state.authorized.write().unwrap() = Arc::new(AuthorizedKeys::default());
+        state.recheck_sessions();
+        assert!(valid_cancel.is_cancelled());
+
+        let (identity, authorized) = authorized_test_key();
+        let changed_path = PathBuf::from("/srv/backup-new");
+        let state = test_state(test_config(module_path.clone()), authorized);
+        let path_cancel = CancellationToken::new();
+        insert_session(
+            &state,
+            2,
+            identity.fingerprint(),
+            module_path,
+            path_cancel.clone(),
+        );
+        *state.cfg.write().unwrap() = Arc::new(test_config(changed_path));
+        state.recheck_sessions();
+        assert!(path_cancel.is_cancelled());
+    }
+
+    #[test]
+    fn key_count_guard_removes_session_and_decrements_key_count() {
+        let (identity, authorized) = authorized_test_key();
+        let state = test_state(test_config(PathBuf::from("/srv/backup")), authorized);
+        let cancel = CancellationToken::new();
+        insert_session(
+            &state,
+            42,
+            identity.fingerprint(),
+            PathBuf::from("/srv/backup"),
+            cancel,
+        );
+        state
+            .per_key_count
+            .lock()
+            .unwrap()
+            .insert("alice".into(), 1);
+
+        drop(KeyCountGuard {
+            state: state.clone(),
+            key_name: "alice".into(),
+            session_id: 42,
+        });
+
+        assert!(!state.active_sessions.lock().unwrap().contains_key(&42));
+        assert!(!state.per_key_count.lock().unwrap().contains_key("alice"));
+    }
+
+    #[test]
+    fn audit_handshake_failure_is_safe_to_call() {
+        audit_handshake_failure("test rejection");
     }
 }

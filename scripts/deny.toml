@@ -1,0 +1,45 @@
+# cargo-deny policy for srsync.
+# Run from the workspace root: cargo deny --config scripts/deny.toml check
+
+# Only evaluate the platforms srsync ships for. Without this, cargo-deny also
+# walks wasm32-only dependencies (for example quinn-proto pulls `ring` only for
+# `cfg(all(target_family = "wasm", target_os = "unknown"))`).
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+]
+all-features = false
+
+[advisories]
+version = 2
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+deny = ["ring"]
+
+[licenses]
+version = 2
+confidence-threshold = 0.9
+# Permissive licenses compatible with srsync's MIT license. Add new entries
+# only after reviewing the license of the crate that needs them.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

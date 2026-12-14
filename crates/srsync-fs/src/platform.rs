@@ -252,8 +252,13 @@ impl PlatformFs for LinuxFs {
         let mut copied = 0u64;
         while remaining > 0 {
             let chunk = remaining.min(usize::MAX as u64) as usize;
-            match rustix::fs::copy_file_range(src, Some(&mut src_off), dst, Some(&mut dst_off), chunk)
-            {
+            match rustix::fs::copy_file_range(
+                src,
+                Some(&mut src_off),
+                dst,
+                Some(&mut dst_off),
+                chunk,
+            ) {
                 Ok(0) => break,
                 Ok(n) => {
                     copied += n as u64;
@@ -265,8 +270,7 @@ impl PlatformFs for LinuxFs {
                     | rustix::io::Errno::INVAL
                     | rustix::io::Errno::OPNOTSUPP,
                 ) => {
-                    let rest =
-                        copy_range_pread_pwrite(src, src_off, dst, dst_off, remaining)?;
+                    let rest = copy_range_pread_pwrite(src, src_off, dst, dst_off, remaining)?;
                     return Ok(copied + rest);
                 }
                 Err(e) => return Err(e.into()),
@@ -315,9 +319,7 @@ impl PlatformFs for LinuxFs {
         match rustix::fs::fallocate(file, rustix::fs::FallocateFlags::KEEP_SIZE, 0, len) {
             Ok(()) => Ok(()),
             Err(
-                rustix::io::Errno::OPNOTSUPP
-                | rustix::io::Errno::NOSYS
-                | rustix::io::Errno::INVAL,
+                rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS | rustix::io::Errno::INVAL,
             ) => Ok(()),
             Err(e) => Err(e.into()),
         }
@@ -450,9 +452,8 @@ impl PlatformFs for MacFs {
         }
         let mut names_buf = vec![0u8; size as usize];
         // SAFETY: names_buf has capacity `size`.
-        let got = unsafe {
-            libc::flistxattr(fd, names_buf.as_mut_ptr().cast(), names_buf.len(), 0)
-        };
+        let got =
+            unsafe { libc::flistxattr(fd, names_buf.as_mut_ptr().cast(), names_buf.len(), 0) };
         if got <= 0 {
             return Ok(Vec::new());
         }
@@ -468,7 +469,8 @@ impl PlatformFs for MacFs {
                 continue;
             };
             // SAFETY: querying value length for valid fd and C string.
-            let vsize = unsafe { libc::fgetxattr(fd, cname.as_ptr(), std::ptr::null_mut(), 0, 0, 0) };
+            let vsize =
+                unsafe { libc::fgetxattr(fd, cname.as_ptr(), std::ptr::null_mut(), 0, 0, 0) };
             if vsize < 0 {
                 continue;
             }

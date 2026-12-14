@@ -32,7 +32,11 @@ fn frame_roundtrip_all_message_types() {
         }
         other => panic!("unexpected: {other:?}"),
     }
-    assert!(read_frame::<_, Control>(&mut cursor, &mut scratch).unwrap().is_none());
+    assert!(
+        read_frame::<_, Control>(&mut cursor, &mut scratch)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -76,14 +80,25 @@ async fn async_frame_roundtrip_and_errors() {
     drop(w);
 
     let mut scratch = Vec::new();
-    let d1: Control = read_frame_async(&mut r, &mut scratch).await.unwrap().unwrap();
+    let d1: Control = read_frame_async(&mut r, &mut scratch)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(matches!(d1, Control::ListModules));
-    let d2: Control = read_frame_async(&mut r, &mut scratch).await.unwrap().unwrap();
+    let d2: Control = read_frame_async(&mut r, &mut scratch)
+        .await
+        .unwrap()
+        .unwrap();
     match d2 {
         Control::Modules(m) => assert_eq!(m.len(), 1),
         other => panic!("unexpected {other:?}"),
     }
-    assert!(read_frame_async::<_, Control>(&mut r, &mut scratch).await.unwrap().is_none());
+    assert!(
+        read_frame_async::<_, Control>(&mut r, &mut scratch)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // Oversized async write
     let (mut w2, mut r2) = tokio::io::duplex(64);
@@ -92,16 +107,25 @@ async fn async_frame_roundtrip_and_errors() {
 
     // Oversized async read
     use tokio::io::AsyncWriteExt;
-    w2.write_all(&((MAX_FRAME + 5) as u32).to_le_bytes()).await.unwrap();
+    w2.write_all(&((MAX_FRAME + 5) as u32).to_le_bytes())
+        .await
+        .unwrap();
     drop(w2);
-    assert!(read_frame_async::<_, Vec<u8>>(&mut r2, &mut scratch).await.is_err());
+    assert!(
+        read_frame_async::<_, Vec<u8>>(&mut r2, &mut scratch)
+            .await
+            .is_err()
+    );
 
     // Truncated async header
     let (mut w3, mut r3) = tokio::io::duplex(64);
     w3.write_all(&[1, 2]).await.unwrap();
     drop(w3);
     assert_eq!(
-        read_frame_async::<_, u32>(&mut r3, &mut scratch).await.unwrap_err().kind(),
+        read_frame_async::<_, u32>(&mut r3, &mut scratch)
+            .await
+            .unwrap_err()
+            .kind(),
         std::io::ErrorKind::UnexpectedEof
     );
 }
@@ -118,7 +142,10 @@ fn validate_names_paths_modules_chunks() {
     assert!(validate_name(&vec![b'a'; MAX_NAME + 1]).is_err());
 
     assert!(split_relative(b"").unwrap().is_empty());
-    assert_eq!(split_relative(b"a/b/c").unwrap(), vec![&b"a"[..], b"b", b"c"]);
+    assert_eq!(
+        split_relative(b"a/b/c").unwrap(),
+        vec![&b"a"[..], b"b", b"c"]
+    );
     assert!(split_relative(b"/a").is_err());
     assert!(split_relative(b"a/").is_err());
     assert!(split_relative(b"a//b").is_err());
@@ -135,37 +162,119 @@ fn validate_names_paths_modules_chunks() {
     assert!(validate_module_name(b"a/b").is_err());
     assert!(validate_module_name(&[b'a'; 65]).is_err());
 
-    assert_eq!(ChunkParams::for_size(0), ChunkParams { min: 4096, avg: 16384, max: 65536 });
-    assert_eq!(ChunkParams::for_size(128 << 20), ChunkParams { min: 4096, avg: 16384, max: 65536 });
-    assert_eq!(ChunkParams::for_size(1 << 30), ChunkParams { min: 32768, avg: 131072, max: 524288 });
-    assert_eq!(ChunkParams::for_size(8 << 30), ChunkParams { min: 262144, avg: 1048576, max: 4194304 });
+    assert_eq!(
+        ChunkParams::for_size(0),
+        ChunkParams {
+            min: 4096,
+            avg: 16384,
+            max: 65536
+        }
+    );
+    assert_eq!(
+        ChunkParams::for_size(128 << 20),
+        ChunkParams {
+            min: 4096,
+            avg: 16384,
+            max: 65536
+        }
+    );
+    assert_eq!(
+        ChunkParams::for_size(1 << 30),
+        ChunkParams {
+            min: 32768,
+            avg: 131072,
+            max: 524288
+        }
+    );
+    assert_eq!(
+        ChunkParams::for_size(8 << 30),
+        ChunkParams {
+            min: 262144,
+            avg: 1048576,
+            max: 4194304
+        }
+    );
     assert!(validate_chunk_params(ChunkParams::for_size(1 << 20)).is_ok());
-    assert!(validate_chunk_params(ChunkParams { min: 512, avg: 4096, max: 16384 }).is_err());
-    assert!(validate_chunk_params(ChunkParams { min: 8192, avg: 4096, max: 16384 }).is_err());
-    assert!(validate_chunk_params(ChunkParams { min: 4096, avg: 16384, max: MAX_CHUNK_SIZE + 1 }).is_err());
+    assert!(
+        validate_chunk_params(ChunkParams {
+            min: 512,
+            avg: 4096,
+            max: 16384
+        })
+        .is_err()
+    );
+    assert!(
+        validate_chunk_params(ChunkParams {
+            min: 8192,
+            avg: 4096,
+            max: 16384
+        })
+        .is_err()
+    );
+    assert!(
+        validate_chunk_params(ChunkParams {
+            min: 4096,
+            avg: 16384,
+            max: MAX_CHUNK_SIZE + 1
+        })
+        .is_err()
+    );
 }
 
 #[test]
 fn item_change_formatting_and_timestamp() {
-    let ts1 = Timestamp { secs: 100, nanos: 500 };
-    let ts2 = Timestamp { secs: 100, nanos: 700 };
+    let ts1 = Timestamp {
+        secs: 100,
+        nanos: 500,
+    };
+    let ts2 = Timestamp {
+        secs: 100,
+        nanos: 700,
+    };
     assert_eq!(ts1.diff_ns(ts2), 200);
     assert_eq!(ts2.diff_ns(ts1), 200);
 
-    let new_file = ItemChange { sent: true, new_entry: true, ..Default::default() };
+    let new_file = ItemChange {
+        sent: true,
+        new_entry: true,
+        ..Default::default()
+    };
     assert_eq!(new_file.format_prefix(EntryKind::File, true), "<f+++++++++");
-    assert_eq!(new_file.format_prefix(EntryKind::File, false), ">f+++++++++");
+    assert_eq!(
+        new_file.format_prefix(EntryKind::File, false),
+        ">f+++++++++"
+    );
 
-    let upd = ItemChange { sent: true, size: true, time: true, ..Default::default() };
+    let upd = ItemChange {
+        sent: true,
+        size: true,
+        time: true,
+        ..Default::default()
+    };
     assert_eq!(upd.format_prefix(EntryKind::File, true), "<f.st......");
 
-    let dir_t = ItemChange { time: true, ..Default::default() };
+    let dir_t = ItemChange {
+        time: true,
+        ..Default::default()
+    };
     assert_eq!(dir_t.format_prefix(EntryKind::Dir, true), ".d..t......");
 
-    let link = ItemChange { local_change: true, new_entry: true, ..Default::default() };
+    let link = ItemChange {
+        local_change: true,
+        new_entry: true,
+        ..Default::default()
+    };
     assert_eq!(link.format_prefix(EntryKind::Symlink, true), "cL+++++++++");
 
-    let hl = ItemChange { hard_link: true, perms: true, owner: true, group: true, xattrs: true, checksum: true, ..Default::default() };
+    let hl = ItemChange {
+        hard_link: true,
+        perms: true,
+        owner: true,
+        group: true,
+        xattrs: true,
+        checksum: true,
+        ..Default::default()
+    };
     assert_eq!(hl.format_prefix(EntryKind::File, true), "hfc..pog..x");
 
     let spec = ItemChange::default();
@@ -231,5 +340,10 @@ proptest! {
         let _ = read_frame::<_, ListFrame>(&mut cursor2, &mut scratch);
         let mut cursor3 = Cursor::new(&data);
         let _ = read_frame::<_, TransferFrame>(&mut cursor3, &mut scratch);
+    }
+
+    #[test]
+    fn split_relative_never_panics_on_arbitrary_bytes(data in proptest::collection::vec(any::<u8>(), 0..4096)) {
+        let _ = split_relative(&data);
     }
 }
