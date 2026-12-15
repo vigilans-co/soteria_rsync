@@ -149,7 +149,7 @@ srsync-ml-dsa-65 SHA256:La9YBln9Qj3K1co07ATjOcmJqLaUvfrtKO0GHfdSxGQ alice@laptop
    algorithm                       fingerprint                          name
 ```
 
-There are no user names and no passwords. Access is granted to keys.
+There are no usernames and no passwords. Access is granted to keys.
 
 **Fingerprint.** `SHA256:` followed by the base64 of the SHA-256 hash of the public key. It is
 safe to publish, to send by e-mail, and to read out over the phone. Trust decisions are made on
@@ -651,7 +651,7 @@ cL+++++++++ latest -> 2026/12
 *deleting   tmp/export.log
 ```
 
-The itemised format is rsync's:
+The itemized format is rsync's:
 
 ```
 YXcstpoguax path
