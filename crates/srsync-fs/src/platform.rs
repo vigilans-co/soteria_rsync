@@ -2,7 +2,9 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::sync::Arc;
 
-use rustix::fs::{AtFlags, Mode, OFlags, RawMode};
+use rustix::fs::AtFlags;
+#[cfg(target_os = "linux")]
+use rustix::fs::{Mode, OFlags, RawMode};
 use srsync_proto::{EntryKind, Timestamp};
 
 use crate::safe_root::{fstat, futimens, lstat_at, open_file_temp, stat_to_raw, unlink_at};

@@ -18,6 +18,8 @@ rustix.workspace = true
 srsync-proto.workspace = true
 thiserror.workspace = true
 unicode-normalization.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
 xattr.workspace = true
 
 [dev-dependencies]
