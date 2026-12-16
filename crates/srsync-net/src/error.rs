@@ -20,7 +20,7 @@ pub enum NetError {
     Connect(String),
     #[error("connect timeout to {0}")]
     ConnectTimeout(String),
-    #[error("the server does not authorise this key")]
+    #[error("the server does not authorize this key")]
     Unauthorized,
     #[error("HOST KEY MISMATCH for {host}: expected {expected}, received {received}")]
     HostKeyMismatch {

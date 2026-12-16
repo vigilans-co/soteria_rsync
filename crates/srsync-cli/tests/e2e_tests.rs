@@ -784,7 +784,7 @@ allow = ["alice@test"]
     ])
     .await;
     assert_eq!(rogue_ls.status.code(), Some(EXIT_AUTH));
-    assert!(String::from_utf8_lossy(&rogue_ls.stderr).contains("does not authorise this key"));
+    assert!(String::from_utf8_lossy(&rogue_ls.stderr).contains("does not authorize this key"));
 
     // 6e. Wrong --host-fingerprint -> exit 5 HOST KEY MISMATCH
     let wrong_fp = run_cli_async(vec![
