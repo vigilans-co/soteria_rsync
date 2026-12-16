@@ -35,8 +35,8 @@ pub struct Grant {
     pub max_delete: Option<u64>,
 }
 
-/// Ordered authorisation checks on `Hello` (§13.3).
-/// Unknown module and unauthorised key produce the exact same error ("module not available")
+/// Ordered authorization checks on `Hello` (§13.3).
+/// Unknown module and unauthorized key produce the exact same error ("module not available")
 /// so clients cannot probe for module names!
 pub fn check_policy(
     cfg: &ValidatedDaemonConfig,

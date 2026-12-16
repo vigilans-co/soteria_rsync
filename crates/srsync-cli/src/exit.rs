@@ -71,7 +71,7 @@ pub fn map_abort_code(code: AbortCode) -> i32 {
 pub fn map_net_error(err: NetError, pub_line_hint: Option<&str>) -> CliError {
     match err {
         NetError::Unauthorized => {
-            let mut msg = "the server does not authorise this key".to_string();
+            let mut msg = "the server does not authorize this key".to_string();
             if let Some(line) = pub_line_hint {
                 msg.push_str(&format!(
                     "\nAdd this line to the server's authorized_keys:\n  {line}"

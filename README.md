@@ -1502,6 +1502,11 @@ sudo install -m 0755 "srsync-${VERSION}-${TARGET}/srsync" /usr/local/bin/srsync
 
 * [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — the complete design: protocol, algorithms,
   security model, concurrency, statistics, test plan and implementation roadmap.
+* [`docs/AUTHN_AUTHZ_ARCHITECTURE.md`](docs/AUTHN_AUTHZ_ARCHITECTURE.md) — how authentication and
+  authorization work, the post-quantum cryptography they rely on, and how srsync compares with
+  the rsync daemon and rsync over SSH.
+* [`docs/THREAT_MODEL_STRIDE.md`](docs/THREAT_MODEL_STRIDE.md) — STRIDE threat model, findings and
+  operator hardening checklist.
 * [`docs/INITIAL_ANALYSIS.md`](docs/INITIAL_ANALYSIS.md) — the analysis that motivated the project.
 
 Licensed under the MIT license; see [`LICENSE`](LICENSE).
