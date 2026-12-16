@@ -11,6 +11,8 @@ use rustix::fs::{AtFlags, FileType, Gid, Mode, OFlags, RawMode, Timestamps, Uid}
 use rustix::io::Errno;
 pub use srsync_proto::{EntryKind, MAX_DEPTH, MAX_NAME, Timestamp, split_relative, validate_name};
 
+use crate::error::FsError;
+
 #[derive(Debug, Clone, Copy)]
 pub struct RawStat {
     pub kind: EntryKind,
@@ -172,9 +174,7 @@ impl SafeRoot {
 fn open_dir_component(dir: BorrowedFd<'_>, name: &[u8]) -> io::Result<OwnedFd> {
     #[cfg(target_os = "linux")]
     {
-        let path = CString::new(name).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "directory name contains NUL")
-        })?;
+        let path = CString::new(name).map_err(|_| FsError::NulByte("directory name"))?;
         // SAFETY: `open_how` contains only integer fields, for which zero is a valid value.
         let mut how: libc::open_how = unsafe { std::mem::zeroed() };
         how.flags =
@@ -217,6 +217,17 @@ pub fn open_file_ro(dir: BorrowedFd<'_>, name: &[u8]) -> io::Result<File> {
         dir,
         name,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    Ok(File::from(fd))
+}
+
+pub fn open_file_rw(dir: BorrowedFd<'_>, name: &[u8]) -> io::Result<File> {
+    validate_name(name)?;
+    let fd = rustix::fs::openat(
+        dir,
+        name,
+        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
     Ok(File::from(fd))
@@ -277,10 +288,7 @@ pub fn rename_at(
 pub fn symlink_at(target: &[u8], dir: BorrowedFd<'_>, link_name: &[u8]) -> io::Result<()> {
     validate_name(link_name)?;
     if target.contains(&0) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "symlink target contains NUL",
-        ));
+        return Err(FsError::NulByte("symlink target").into());
     }
     Ok(rustix::fs::symlinkat(target, dir, link_name)?)
 }
@@ -384,9 +392,7 @@ pub fn remove_dir_tree(
         return Ok(());
     }
     if st.dev != root_dev {
-        return Err(io::Error::other(
-            "refusing to cross mount point during delete",
-        ));
+        return Err(FsError::CrossMountDelete.into());
     }
     let child_fd = open_dir_at(dir, name)?;
     let mut entries = Vec::new();

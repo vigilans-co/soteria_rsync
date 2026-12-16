@@ -34,6 +34,8 @@ pub struct ServerSection {
     pub min_identity: String,
     #[serde(default = "default_congestion")]
     pub congestion: String,
+    #[serde(default = "default_stream_window")]
+    pub stream_window: String,
     #[serde(default = "default_log_level")]
     pub log_level: String,
     #[serde(default = "default_log_format")]
@@ -50,6 +52,9 @@ fn default_min_identity() -> String {
 }
 fn default_congestion() -> String {
     "cubic".into()
+}
+fn default_stream_window() -> String {
+    "16M".into()
 }
 fn default_log_level() -> String {
     "info".into()
@@ -151,6 +156,8 @@ pub struct ModuleSection {
     #[serde(default)]
     pub max_partial_age: Option<String>,
     #[serde(default)]
+    pub signature_cache: Option<PathBuf>,
+    #[serde(default)]
     pub allow: Vec<String>,
     #[serde(default)]
     pub max_bw: Option<String>,
@@ -177,6 +184,7 @@ pub struct ValidatedDaemonConfig {
     pub authorized_keys_path: PathBuf,
     pub min_identity: MinIdentity,
     pub congestion: Congestion,
+    pub stream_window: u32,
     pub max_sessions: usize,
     pub max_sessions_per_key: usize,
     pub max_streams_per_session: u16,
@@ -200,6 +208,7 @@ pub struct ValidatedModule {
     pub max_bw: Option<u64>,
     pub receive_policy: srsync_engine::ReceivePolicy,
     pub max_delete: Option<u64>,
+    pub signature_cache: Option<PathBuf>,
 }
 
 pub fn load_and_validate_daemon_config(
@@ -252,6 +261,13 @@ pub fn load_and_validate_daemon_config(
     };
     let congestion =
         parse_congestion(&raw.server.congestion).map_err(|e| CliError::config(e.message))?;
+    let stream_window =
+        parse_size(&raw.server.stream_window).map_err(|e| CliError::config(e.message))?;
+    if !(8 << 20..=256 << 20).contains(&stream_window) {
+        return Err(CliError::config(
+            "server.stream_window must be between 8 MiB and 256 MiB",
+        ));
+    }
 
     if raw.limits.max_streams_per_session < 1 {
         return Err(CliError::config(
@@ -321,6 +337,15 @@ pub fn load_and_validate_daemon_config(
                 "module {:?}: path {} is not a directory",
                 m.name,
                 m.path.display()
+            )));
+        }
+        if m.signature_cache
+            .as_ref()
+            .is_some_and(|path| !path.is_absolute())
+        {
+            return Err(CliError::config(format!(
+                "module {:?}: signature_cache path must be absolute",
+                m.name
             )));
         }
         if m.allow.is_empty() {
@@ -413,6 +438,7 @@ pub fn load_and_validate_daemon_config(
             max_bw,
             receive_policy,
             max_delete: m.max_delete,
+            signature_cache: m.signature_cache,
         });
     }
 
@@ -423,6 +449,7 @@ pub fn load_and_validate_daemon_config(
             authorized_keys_path: raw.server.authorized_keys,
             min_identity,
             congestion,
+            stream_window: stream_window as u32,
             max_sessions: raw.limits.max_sessions,
             max_sessions_per_key: raw.limits.max_sessions_per_key,
             max_streams_per_session: raw.limits.max_streams_per_session,

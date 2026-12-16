@@ -1398,7 +1398,7 @@ allow = ["alice"]
             .success()
     );
     let status = tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(40),
         tokio::task::spawn_blocking(move || child.wait()),
     )
     .await

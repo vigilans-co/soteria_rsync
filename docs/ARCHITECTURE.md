@@ -855,14 +855,13 @@ The production `TrustPolicy` implementations extend the two shown here:
 entry in known_hosts or --host-fingerprint?
  ├─ yes ─► PinSet ─► handshake ─► fingerprint differs ─► FAIL "HOST KEY MISMATCH" (exit 5), never prompt
  └─ no  ─► Tofu   ─► handshake completes, no application data sent yet
-            ├─ --accept-new-host ──────────────► append to known_hosts, continue
             ├─ stdin and stderr are a TTY ─────► show fingerprint, ask "Trust this host? [y/N]"
             │                                     y: append to known_hosts, continue · n: close, exit 5
             └─ otherwise (cron, CI) ───────────► FAIL "unknown host key" + the exact command to pin it (exit 5)
 ```
 
-A changed host key is never auto-accepted and never overridden by `--accept-new-host`; the user
-must run `srsync key forget HOST` first. While the prompt is open the QUIC keep-alive (§6.3)
+A changed host key is never auto-accepted; the user must run `srsync key forget HOST` first. While
+the prompt is open the QUIC keep-alive (§6.3)
 holds the connection.
 
 `srsync key scan HOST` uses the same `Tofu` policy with a freshly generated, throw-away client
@@ -989,10 +988,9 @@ pub fn bind(addr: std::net::SocketAddr, server: Option<quinn::ServerConfig>) -> 
     // Best effort. Kernels clamp to net.core.{r,w}mem_max / kern.ipc.maxsockbuf.
     let _ = sock.set_recv_buffer_size(UDP_BUFFER_BYTES);
     let _ = sock.set_send_buffer_size(UDP_BUFFER_BYTES);
-    if sock.recv_buffer_size()? < UDP_BUFFER_BYTES / 2 {
-        tracing::warn!(target: "srsync::net", "UDP receive buffer is small; see README 'Kernel tuning'");
-    }
     sock.bind(&addr.into())?;
+    // The implementation records granted send/receive sizes and emits one warning per process
+    // if either is below half the request; stats also report Linux /proc UDP drops.
     Ok(quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
         server,
@@ -1028,7 +1026,7 @@ impl Default for TransportTuning {
     fn default() -> Self {
         Self {
             max_peer_bidi_streams: 64,
-            stream_window: 8 << 20,
+            stream_window: 16 << 20,
             connection_window: 64 << 20,
             idle_timeout: Duration::from_secs(30),
             keep_alive: Duration::from_secs(5),
@@ -1042,8 +1040,9 @@ pub fn transport_config(t: &TransportTuning) -> Arc<quinn::TransportConfig> {
     c.max_concurrent_bidi_streams(t.max_peer_bidi_streams.into());
     c.max_concurrent_uni_streams(8u32.into());
     c.stream_receive_window(t.stream_window.into());
-    c.receive_window(t.connection_window.into());
-    c.send_window(t.connection_window as u64);
+    let connection_window = t.connection_window.max(t.stream_window);
+    c.receive_window(connection_window.into());
+    c.send_window(connection_window as u64);
     c.datagram_receive_buffer_size(None); // QUIC datagrams are not used
     c.keep_alive_interval(Some(t.keep_alive));
     c.max_idle_timeout(Some(t.idle_timeout.try_into().expect("idle timeout in range")));
@@ -1058,8 +1057,8 @@ pub fn transport_config(t: &TransportTuning) -> Arc<quinn::TransportConfig> {
 | Parameter | Default | Why |
 |---|---|---|
 | `max_peer_bidi_streams` | 64 | The sender's hard cap on concurrent transfer streams. The receiver's `--jobs` (default 8) must stay below it; the value is advertised in `HelloAck`. |
-| `stream_window` | 8 MiB | Enough for one RTT of data at 640 Mbit/s × 100 ms on a single stream. |
-| `connection_window` | 64 MiB | Bounds receive memory per connection. Raise for 10 Gbit/s WAN links. |
+| `stream_window` | 16 MiB | Client/daemon configurable 8–256 MiB. The client can adapt from a prior host RTT/rate sample using `clamp(2 × rate × RTT, 16 MiB, 256 MiB)`; an explicit `--stream-window` or config value wins. |
+| `connection_window` | 64 MiB | Bounds receive memory per connection and is raised to at least `stream_window`. |
 | `keep_alive` | 5 s | Keeps NAT bindings and the idle timer alive during long local phases (hashing, prompts). |
 | `idle_timeout` | 30 s | Detects a dead peer. `--timeout` overrides it. |
 | MTU discovery | quinn default (on) | Do not disable; a detected black hole is surfaced in the statistics. |
@@ -1093,6 +1092,9 @@ which is how the statistics report can say *which* stage was the bottleneck.
 * `--bwlimit RATE` is a token bucket in the sender's pump task, applied to bytes written to
   transfer streams (list and control traffic are exempt). Burst = max(64 KiB, rate × 100 ms).
   The daemon can impose its own cap per session; the lower value wins.
+* `--stream-window SIZE` chooses the local QUIC receive window (8–256 MiB). Without an explicit
+  client/config value, the client uses the last RTT and rate sample for that host and clamps
+  `2 × rate × RTT` to 16–256 MiB; `--bwlimit` supplies the rate estimate when set.
 
 ### 6.7 Connection lifetime, migration and retries
 
@@ -1561,6 +1563,8 @@ pub struct SessionCtx {
     pub link: Arc<dyn Link>,
     pub options: Arc<SessionOptions>,
     pub receive_policy: Arc<ReceivePolicy>,
+    pub sig_cache: Option<Arc<SigCache>>, // local receiver-only cache; never sent on wire
+    pub local: Option<Arc<LocalBridge>>,  // fast source lookup for local sync only
     pub caps: u64,
     pub fs: Arc<dyn PlatformFs>,
     pub events: EventSink,          // §11.1
@@ -1590,7 +1594,7 @@ pub async fn run_receiver(ctx: SessionCtx, dest: DestSpec) -> Result<SideStats, 
 ### 8.1 Sender pipeline
 
 ```
- sources ─► [walk pool]  io_threads × : readdir + lstat, filter, sort, assign ids, record in FileTable
+ sources ─► [walk pool]  io_threads × : bounded waves of open/read/filter, sort, assign ids, record in FileTable
                │ DirListing                                        (bounded queue: 64 listings)
                ▼
             [list encoder]  1 thread: frames ─► zstd ─► ChannelWriter ──► (pump task) ──► L stream
@@ -1626,9 +1630,10 @@ impl FileTable {
 Cost ≈ name length + 5 bytes per entry (about 250 MB for ten million files). The walk assigns
 ids by reserving a contiguous range per listing from an `AtomicU64`.
 
-**Walk order.** A worker takes a directory from a shared work queue, reads it completely, pushes
-its `DirListing` to the list queue, and *only then* enqueues the sub-directories. That ordering
-is what guarantees rule 2 of §7.4 with any number of workers. Symlinks are never followed.
+**Walk order.** The current walk uses bounded waves: directory opens, `readdir`, filtering and
+sorting run in parallel, then listings are emitted in queue order and IDs are allocated
+sequentially. A listing is emitted before its children enter a later wave, preserving rule 2 of
+§7.4 and deterministic IDs. At most `io_threads` directory fds are open per wave. Symlinks are never followed.
 With `--one-file-system`, a sub-directory whose `st_dev` differs from its source root is listed
 as an empty directory and not descended.
 
@@ -1644,15 +1649,14 @@ validation is a `FileError` for that file — never a session abort.
  L stream ─► (pump) ─► [list decoder] 1 thread: zstd ─► frames ─► validate ─► DirTable.register
                            │ DirListing, gated: a directory is released only after its parent
                            ▼                     has been compared              (queue: 64)
-                       [compare pool] io_threads × : ensure dest dir, readdir + lstat dest,
-                           │                         match names, decide (§8.4), note extraneous
-                           ▼ Action                                             (queue: 4096)
-                       (planner task)
-                         ├─ up to date / metadata only / mkdir / symlink ─► [finish pool]
-                         ├─ small file ─► batcher (256 files | 4 MiB | 10 ms) ─┐
-                         ├─ whole file ────────────────────────────────────────┤
-                         └─ delta ─► [signature pool] chunk + hash the basis ──┤
-                                                                               ▼
+                       [compare task] 1 async task: ensure dest dir, match names, decide (§8.4)
+                           │ destination readdir + stat use bounded io_threads metadata pool
+                           ▼ jobs (bounded channel: 128)
+                       [streaming scheduler] spawned before list loop; transfers overlap compare
+                         ├─ small files ─► batcher (256 files | 4 MiB | 50 ms) ─┐
+                         ├─ whole file ─────────────────────────────────────────┤
+                         └─ delta ─► [signature workers] chunk + hash the basis ┤
+                                                                                ▼
                        (transfer task) × jobs: open T, send request, pump response
                            ▼ bytes                                              (queue: 4 slabs)
                        [apply worker] 1 thread per active transfer: (zstd) ─► frames ─► temp file,
@@ -1664,9 +1668,27 @@ validation is a `FileError` for that file — never a session abort.
                        Control::Finished
 ```
 
-Parenthesised stages are tokio tasks; bracketed stages are threads. The **gate** in the list
-decoder exists because a child listing can arrive before the compare worker has created (or
-type-converted) the parent on disk; children wait in a map keyed by parent id.
+Parenthesized stages are tokio tasks; bracketed stages are pools or workers. The **gate** in the
+list decoder exists because a child listing can arrive before the compare task has created (or
+type-converted) the parent on disk; children wait in a map keyed by parent id. Compare remains
+sequential; only destination name/metadata lookup is parallel. The transfer scheduler starts
+before the list ends, and its bounded queue backpressures compare when the receiver is saturated.
+Hard links, deletion and bottom-up directory finalization still wait for all transfers.
+
+**Local-copy bypass.** A local sync installs an optional `LocalBridge` in both `SessionCtx`
+values. `run_sender` publishes its append-only `FileTable` through a `OnceLock`; for eligible
+whole-file regular-file jobs, the receiver resolves the source `FileId`, opens the source through
+`SafeRoot`, clones or copies into a temporary destination file, then re-stats the source. If
+identity, size or mtime changed, the temporary file is discarded and the ordinary in-memory
+transfer proceeds. `--no-whole-file` keeps the delta stream path. Installation still uses the
+shared metadata/atomic-rename path. Small-file batches are not bypassed.
+
+**Signature cache.** The receiver may receive an optional `SigCache` in `SessionCtx`; it is never
+part of the protocol. Entries are keyed by `(device, inode, size, mtime, ChunkParams)` and contain
+bounded chunk lengths and hashes. Cache files are mode `0600`, opened with `O_NOFOLLOW`, validated
+before use, and written through an atomic temporary file. A missing, corrupt, stale or
+parameter-mismatched entry rebuilds the signature from the file. The final file BLAKE3 verification
+remains mandatory after any delta operation.
 
 ### 8.3 Source and destination semantics
 
@@ -1735,7 +1757,7 @@ what `--dry-run` reports.
 
 | Mode | When | Stream contents |
 |---|---|---|
-| **Batch** | file ≤ 64 KiB | Up to 256 files or 4 MiB per stream; flushed after 10 ms without a new item |
+| **Batch** | file ≤ 64 KiB | Up to 256 files or 4 MiB per stream; flushed after 50 ms without a new item |
 | **Whole** | larger file without a usable basis, or `--whole-file` | `FileHeader`, `Data`…, `FileEnd` |
 | **Delta** | file ≥ 256 KiB with a basis (the old destination file and/or a partial file) | request carries the basis signature; response mixes `Copy` and `Data` |
 
@@ -1759,9 +1781,9 @@ the size from the list) and sent in the request:
 
 There is no size cliff between runs: the receiver chunks the old file with the parameters derived
 from the *new* size and the sender reuses exactly those parameters, so both files are always
-chunked identically, even when the file crossed a power-of-two size between runs. The cost is that
-the basis is read and hashed in full for every delta (see `PERFORMANCE.md` §15.5 for a proposed
-signature cache).
+chunked identically, even when the file crossed a power-of-two size between runs. An optional
+receiver signature cache can avoid the pre-transfer basis read; cache refresh after install
+currently rereads and hashes the new file (see `PERFORMANCE.md` §15.5).
 
 **Signature.** For each basis the receiver sends `(len, BLAKE3-128)` per chunk in file order.
 Offsets are implied by the lengths. Chunk hashing is parallelized with rayon across the chunks of
@@ -2129,6 +2151,9 @@ pub struct FsCaps {
 pub trait PlatformFs: Send + Sync + 'static {
     /// One pass over a directory: names plus `lstat` data, "." and ".." removed, unsorted.
     fn read_dir(&self, dir: BorrowedFd<'_>, out: &mut Vec<RawEntry>) -> io::Result<()>;
+    /// Parallel no-follow metadata lookup, bounded by `threads`.
+    fn read_dir_parallel(&self, dir: BorrowedFd<'_>, out: &mut Vec<RawEntry>, threads: usize)
+        -> io::Result<()>;
     /// Empirical probe of the filesystem holding `dir` (creates and removes probe files).
     fn probe(&self, dir: BorrowedFd<'_>) -> io::Result<FsCaps>;
     /// Copy `len` bytes between files, in the kernel where possible. Returns bytes copied.
@@ -2153,9 +2178,9 @@ over `rustix` in the same crate, not trait methods.
 
 | Operation | Linux | macOS |
 |---|---|---|
-| `read_dir` | `getdents64` (via `rustix::fs::Dir`) + `statx`/`fstatat(AT_SYMLINK_NOFOLLOW)` per entry | v1: `readdir` + `fstatat`. Later: `getattrlistbulk`, which returns names and attributes for many entries in one syscall |
+| `read_dir` / `read_dir_parallel` | `getdents64` + bounded parallel `statx`/`fstatat(AT_SYMLINK_NOFOLLOW)` per entry | `readdir` + bounded parallel `fstatat`; a bulk `getattrlistbulk` path remains future work |
 | `copy_range` | `copy_file_range` (falls back to read/write on `EXDEV`/`ENOSYS`/`EINVAL`) | `pread`/`pwrite` loop |
-| `reflink` | `ioctl(FICLONE)` (Btrfs, XFS, bcachefs) | `clonefileat` (APFS) |
+| `reflink` | `ioctl(FICLONE)` where supported | `fclonefileat` (APFS) |
 | `preallocate` | `fallocate(FALLOC_FL_KEEP_SIZE)` | `fcntl(F_PREALLOCATE)` |
 | `advise_sequential` | `posix_fadvise(SEQUENTIAL)` | `fcntl(F_RDAHEAD, 1)` |
 | `sync` | `fsync` | `fcntl(F_FULLFSYNC)` |
@@ -2389,27 +2414,20 @@ looks up each source entry by key.
 * The probe result is assumed to hold for the whole destination tree. (Per-directory `casefold`
   on ext4 and mixed mounts below the destination are not detected in v1.)
 
-### 9.4 Reflink and the clone-and-patch strategy (after v1)
+### 9.4 Reflink and clone-and-patch
 
-D8 says v1 always rebuilds. The following optimization is specified now so the apply code is
-shaped for it:
+When `PlatformFs::reflink` is supported, the receiver clones basis 0 to its generated temporary
+name before applying a delta. A `Copy` from basis 0 at the identical output offset is already
+present in the clone, so the receiver hashes that source range without writing it. Other `Copy`
+operations read from the original basis and write at the current output offset; `Data` writes
+literal bytes. The output is truncated to the verified new size and still passes the normal
+whole-file BLAKE3 check before atomic installation. If clone creation is unsupported, the receiver
+uses the original materialize-and-copy path.
 
-```rust
-pub enum ApplyStrategy {
-    Rebuild,        // v1: write every byte of the new file into the temp file
-    CloneAndPatch,  // later: temp = reflink(basis); overwrite only what differs
-}
-```
-
-`CloneAndPatch` applies when `FsCaps.reflink` is true, the basis is the existing destination
-file and the file is large (≥ 64 MiB). The temp file starts as a copy-on-write clone of the
-basis. A `Copy` whose basis offset equals the output offset is a no-op; any other `Copy` reads
-from the *original* basis (never from the temp file being modified) and writes; `Data` writes;
-finally the temp file is truncated to the new length. Because skipped ranges are never read, the
-hash cannot be accumulated on the fly; the temp file is hashed in one sequential read before
-installation. Result: identical integrity guarantee, but unchanged blocks are neither rewritten
-nor duplicated on disk — a VM image or database file with small in-place changes costs only its
-changed blocks (and snapshots keep sharing the rest).
+Linux uses `FICLONE` where available; macOS uses `fclonefileat` on APFS and falls back on
+`ENOTSUP`, `EXDEV`, `EINVAL` or `ENOSYS`. Local regular-file transfers use the same clone attempt
+before falling back to `copy_range`. The macOS path is implemented but has not been executed on the
+Linux development host.
 
 ### 9.5 I/O backends
 
@@ -3523,6 +3541,7 @@ compress = true
 | `--io-threads N` | min(2 × cores, 16) | Threads for scanning and comparing |
 | `--bwlimit RATE` | — | Limit transfer rate (`10M`, `500K`; bytes per second) |
 | `--partial` / `--no-partial` | on | Keep interrupted files for resume |
+| `--signature-cache PATH` | disabled | Optional private receiver cache; misses rebuild signatures and cache refresh reads are counted |
 | `--fsync` | off | Flush files and directories to stable storage before reporting success |
 | `--mkpath` | off | Create missing parent directories of the destination |
 | `-n, --dry-run` | off | Show what would be done |
@@ -3535,11 +3554,12 @@ compress = true
 | `-I, --identity FILE` | client identity | Private key to authenticate with |
 | `--known-hosts FILE` | client file | Alternative trust store |
 | `--host-fingerprint FPR` | — | Require exactly this daemon key (no TOFU, no known_hosts lookup) |
-| `--accept-new-host` | off | Trust an unknown daemon key without asking (never a changed one) |
+| First-contact host key | interactive `yes/no` | Unknown hosts are prompted; changed keys are rejected |
 | `--connect-timeout SECS` | 10 | Per address |
 | `--timeout SECS` | 30 | Idle timeout |
 | `--retries N` | 0 | Re-run after connection failures |
 | `--congestion cubic\|bbr` | cubic | Congestion controller |
+| `--stream-window SIZE` | adaptive | Per-stream receive window, 8–256 MiB |
 | `-4`, `-6` | — | Restrict address family |
 | **Reporting** | | |
 | `--progress[=auto\|bar\|plain\|json\|off]`, `--no-progress` | auto | §11.2 |
@@ -3598,6 +3618,7 @@ min_identity = "ml-dsa-65"             # default; use "any" only for Ed25519 cli
 congestion = "cubic"                    # cubic | bbr
 log_level = "info"                     # error | warn | info | debug | trace
 log_format = "text"                    # text | json
+stream_window = "16M"                  # 8M..256M per-stream receive window
 
 [limits]
 max_sessions = 64
@@ -3623,6 +3644,7 @@ symlinks = "safe"                      # keep | safe | refuse
 append_only = false
 max_file_size = "1T"
 max_partial_age = "720h"
+signature_cache = "/var/cache/srsync/backup" # optional; must be writable by the daemon
 max_bw = "20M"                         # optional per-module bytes/second cap
 allow = ["alice@laptop", "ci-runner"]
 ```
@@ -3645,6 +3667,7 @@ not only transfers. The hello deadline is 15 seconds.
 | `append_only` | no | `false` | Skip existing non-directory entries, allow adding children to existing directories, and refuse `--delete` |
 | `max_file_size` | no | unlimited | Reject oversized listed/incoming files |
 | `max_partial_age` | no | no expiry | Remove older partial-resume files discovered during a scan |
+| `signature_cache` | no | disabled | Absolute, private directory for receiver-side cached basis signatures; cache errors disable the cache and fall back to reading the basis |
 | `owner` | no | `"daemon"` | `"daemon"` forces receiving IDs to the service account; `"keep"` preserves sender IDs where OS permissions allow |
 | `force_uid`, `force_gid` | no | owner-derived | Override the receiving IDs set by `owner` |
 | `allow_suid` | no | `false` | Allow setuid/setgid mode bits; otherwise they are stripped |
@@ -4095,10 +4118,10 @@ Linux → macOS.
 | BBR as default congestion controller (D17) | CUBIC |
 | `fast-apple-datapath` in macOS release builds | off |
 | `--jobs`, batch size, small-file threshold, delta minimum size | 8 · 256 files / 4 MiB · 64 KiB · 256 KiB |
-| Stream / connection windows | 8 MiB / 64 MiB |
+| Stream / connection windows | 16 MiB default / 64 MiB; 8–256 MiB stream window configurable |
 | `getattrlistbulk` on macOS; `openat2` and `io_uring` on Linux | not used |
 | Several connections per session (§6.9) | one |
-| Clone-and-patch (§9.4) | off |
+| Clone-and-patch (§9.4) | enabled where reflink is supported |
 
 ---
 
@@ -4137,10 +4160,9 @@ Maintenance guidance:
 
 ## 19. Future work
 
-* **Clone-and-patch** installs on reflink filesystems (§9.4).
 * **Several QUIC connections per session** for multi-core throughput (§6.9).
-* **Signature cache** — persist basis signatures keyed by `(dev, inode, size, mtime)` so
-  repeated deltas of large files skip the destination read.
+* **Incremental signature-cache population** — compute chunk signatures while applying writes so
+  cache refresh does not reread the entire installed file (§8.6).
 * **Cross-file deduplication** — a per-session chunk index so renamed or duplicated files are
   matched against each other, not only against their own old version.
 * **Encrypted private keys and OS keychains**, hardware-backed keys, `mlock`, and zeroization of
@@ -4178,7 +4200,7 @@ Maintenance guidance:
 | Chunk parameters | avg = clamp(next_pow2(size / 8192), 16 KiB, 1 MiB); min = avg / 4; max = avg × 4 | §8.6 |
 | Chunk hash / file hash | BLAKE3 truncated to 128 bit / BLAKE3-256 | D7 |
 | Small-file (batch) threshold | ≤ 64 KiB | §8.5 |
-| Batch flush | 256 files or 4 MiB or 10 ms idle | §8.5 |
+| Batch flush | 256 files or 4 MiB or 50 ms idle | §8.5 |
 | Delta minimum size | 256 KiB | §8.5 |
 | Partial file minimum | 1 MiB | §8.9 |
 | Stale temp file age | 24 h | §8.9 |
@@ -4191,7 +4213,8 @@ Maintenance guidance:
 | Concurrent handshakes / per-IP rate / burst | 32 / 10 s⁻¹ / 20 | §13.2 |
 | Daemon hello deadline | 15 s | §6.8 |
 | Maximum zstd window log | 24 | §13.2 |
-| Stream / connection receive window | 8 MiB / 64 MiB | §6.3 |
+| Stream / connection receive window | 16 MiB / 64 MiB default; stream configurable 8–256 MiB | §6.3 |
+| List encoder flush interval | 10 ms | §8.1 |
 | UDP socket buffers requested | 8 MiB | §6.2 |
 | Keep-alive / idle timeout | 5 s / 30 s | §6.3 |
 | Connect timeout | 10 s per address | §6.7 |

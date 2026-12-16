@@ -1,17 +1,18 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use srsync_delta::{BasisIndex, ChunkParams, build_signature};
 use srsync_fs::{
     FsCaps, IdCache, Located, MatchKey, PlatformFs, RawEntry, escape_display, fchmod, fchown,
     fstat, futimens, is_partial_name, is_reserved_name, is_temp_name, lchown_at, link_at, lstat_at,
-    match_key, mkdir_at, open_dir_at, open_file_ro, open_file_temp, partial_name_for, readlink_at,
-    remove_dir_tree, rename_at, symlink_at, temp_name_for, unlink_at, utimens_at_nofollow,
+    match_key, mkdir_at, open_dir_at, open_file_ro, open_file_rw, open_file_temp, partial_name_for,
+    readlink_at, remove_dir_tree, rename_at, symlink_at, temp_name_for, unlink_at,
+    utimens_at_nofollow,
 };
 use srsync_proto::{
     Action, BatchItem, CompareMode, Decision, DirListing, Entry, EntryKind, ErrorCode, Event,
@@ -37,6 +38,7 @@ const BATCH_MAX_BYTES: u64 = 4 << 20;
 const STALE_TEMP_AGE_SECS: i64 = 24 * 3600;
 const MAX_VERIFY_RETRIES: u8 = 2;
 
+#[derive(Clone)]
 struct DirInfo {
     parent: Option<FileId>,
     name: Vec<u8>,
@@ -90,7 +92,7 @@ struct FileTransferJob {
 /// LRU directory fd cache (capacity 256, §9.2) backed by `SafeRoot`.
 struct DirTable {
     root_fd: OwnedFd,
-    dirs: HashMap<FileId, DirInfo>,
+    dirs: RwLock<HashMap<FileId, DirInfo>>,
     fd_cache: Mutex<LruFdCache>,
 }
 
@@ -149,8 +151,34 @@ impl DirTable {
         );
         Self {
             root_fd,
-            dirs,
+            dirs: RwLock::new(dirs),
             fd_cache: Mutex::new(LruFdCache::new(256)),
+        }
+    }
+
+    fn dir_info(&self, id: FileId) -> Option<DirInfo> {
+        self.dirs.read().ok()?.get(&id).cloned()
+    }
+
+    fn set_root_meta(&self, meta: Option<Entry>) {
+        if let Ok(mut dirs) = self.dirs.write()
+            && let Some(root) = dirs.get_mut(&FileId(0))
+        {
+            root.meta = meta;
+        }
+    }
+
+    fn set_root_virtual_absent(&self) {
+        if let Ok(mut dirs) = self.dirs.write()
+            && let Some(root) = dirs.get_mut(&FileId(0))
+        {
+            root.virtual_absent = true;
+        }
+    }
+
+    fn insert_dir(&self, id: FileId, info: DirInfo) {
+        if let Ok(mut dirs) = self.dirs.write() {
+            dirs.insert(id, info);
         }
     }
 
@@ -163,10 +191,14 @@ impl DirTable {
         {
             return Ok(fd);
         }
+        let dirs = self
+            .dirs
+            .read()
+            .map_err(|_| io::Error::other("directory table lock poisoned"))?;
         let mut comps = Vec::new();
         let mut cur = id;
         while cur != FileId(0) {
-            let info = self.dirs.get(&cur).ok_or_else(|| {
+            let info = dirs.get(&cur).ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
                     format!("unknown dir FileId({})", cur.0),
@@ -189,9 +221,10 @@ impl DirTable {
     }
 
     fn full_rel_path(&self, dir_id: FileId, name: &[u8]) -> Vec<u8> {
-        let prefix = self
-            .dirs
-            .get(&dir_id)
+        let dirs = self.dirs.read().ok();
+        let prefix = dirs
+            .as_ref()
+            .and_then(|d| d.get(&dir_id))
             .map(|d| d.rel_path.as_slice())
             .unwrap_or(b"");
         if prefix.is_empty() {
@@ -207,8 +240,8 @@ impl DirTable {
 }
 
 struct RemoteIdMap {
-    users: HashMap<u32, String>,
-    groups: HashMap<u32, String>,
+    users: RwLock<HashMap<u32, String>>,
+    groups: RwLock<HashMap<u32, String>>,
     cache: IdCache,
     force_uid: Option<u32>,
     force_gid: Option<u32>,
@@ -217,8 +250,8 @@ struct RemoteIdMap {
 impl RemoteIdMap {
     fn new(policy: &crate::ReceivePolicy) -> Self {
         Self {
-            users: HashMap::new(),
-            groups: HashMap::new(),
+            users: RwLock::new(HashMap::new()),
+            groups: RwLock::new(HashMap::new()),
             cache: IdCache::new(),
             force_uid: policy.force_uid,
             force_gid: policy.force_gid,
@@ -233,7 +266,10 @@ impl RemoteIdMap {
             return remote_uid;
         }
         self.users
-            .get(&remote_uid)
+            .read()
+            .ok()
+            .and_then(|users| users.get(&remote_uid).cloned())
+            .as_ref()
             .and_then(|name| self.cache.uid_by_name(name))
             .unwrap_or(remote_uid)
     }
@@ -246,7 +282,10 @@ impl RemoteIdMap {
             return remote_gid;
         }
         self.groups
-            .get(&remote_gid)
+            .read()
+            .ok()
+            .and_then(|groups| groups.get(&remote_gid).cloned())
+            .as_ref()
             .and_then(|name| self.cache.gid_by_name(name))
             .unwrap_or(remote_gid)
     }
@@ -466,16 +505,14 @@ pub async fn run_receiver(
     {
         emit_policy_warning(&ctx, None, "restricted root metadata from sender");
     }
-    let mut id_map = RemoteIdMap::new(&ctx.receive_policy);
+    let id_map = RemoteIdMap::new(&ctx.receive_policy);
     let mut deferred_frames: VecDeque<ListFrame> = VecDeque::new();
 
     // Buffer until we know the root listing (needed if DestTarget is DeferredMissing or SingleFileTarget).
     let (dir_table, rename_override, root_virtual_absent) = match dest_target {
         DestTarget::ReadyDir { fd, protected_root } => {
-            let mut dt = DirTable::new(fd, protected_root);
-            if let Some(d0) = dt.dirs.get_mut(&FileId(0)) {
-                d0.meta = begin_root;
-            }
+            let dt = DirTable::new(fd, protected_root);
+            dt.set_root_meta(begin_root);
             (dt, None, false)
         }
         DestTarget::DeferredMissing { parent_fd, name } => {
@@ -494,11 +531,15 @@ pub async fn run_receiver(
                 let frame = item?;
                 match &frame {
                     ListFrame::IdMap { users, groups } => {
-                        for (u, n) in users {
-                            id_map.users.insert(*u, n.clone());
+                        if let Ok(mut map) = id_map.users.write() {
+                            for (u, n) in users {
+                                map.insert(*u, n.clone());
+                            }
                         }
-                        for (g, n) in groups {
-                            id_map.groups.insert(*g, n.clone());
+                        if let Ok(mut map) = id_map.groups.write() {
+                            for (g, n) in groups {
+                                map.insert(*g, n.clone());
+                            }
                         }
                     }
                     ListFrame::Dir(dl) if dl.dir == FileId(0) => {
@@ -530,11 +571,9 @@ pub async fn run_receiver(
                 let dt = DirTable::new(parent_fd, true);
                 (dt, Some(name), false)
             } else if ctx.options.dry_run {
-                let mut dt = DirTable::new(parent_fd, true);
-                if let Some(d0) = dt.dirs.get_mut(&FileId(0)) {
-                    d0.meta = begin_root;
-                    d0.virtual_absent = true;
-                }
+                let dt = DirTable::new(parent_fd, true);
+                dt.set_root_meta(begin_root);
+                dt.set_root_virtual_absent();
                 (dt, None, true)
             } else {
                 mkdir_at(parent_fd.as_fd(), &name, 0o777).map_err(|e| EngineError::Io {
@@ -548,10 +587,8 @@ pub async fn run_receiver(
                     path: escape_display(&dest.path),
                     source: e,
                 })?;
-                let mut dt = DirTable::new(fd, false);
-                if let Some(d0) = dt.dirs.get_mut(&FileId(0)) {
-                    d0.meta = begin_root;
-                }
+                let dt = DirTable::new(fd, false);
+                dt.set_root_meta(begin_root);
                 (dt, None, false)
             }
         }
@@ -567,7 +604,9 @@ pub async fn run_receiver(
         ctx.fs.probe(dir_table.root_fd.as_fd()).unwrap_or_default()
     };
 
-    let mut dir_table = dir_table;
+    let dir_table = Arc::new(dir_table);
+    let id_map = Arc::new(id_map);
+    let installed_shared = Arc::new(Mutex::new(HashMap::new()));
     let mut seen_ids: HashSet<FileId> = HashSet::new();
     seen_ids.insert(FileId(0));
 
@@ -577,14 +616,37 @@ pub async fn run_receiver(
     // Accumulated entries for a directory that spans multiple DirListing frames
     let mut partial_dir_entries: HashMap<FileId, Vec<(FileId, Entry)>> = HashMap::new();
 
-    let mut transfer_jobs: Vec<FileTransferJob> = Vec::new();
     let mut pending_deletes: Vec<PendingDelete> = Vec::new();
     let mut pending_hard_links: Vec<PendingHardLink> = Vec::new();
-    let mut installed_map: HashMap<FileId, InstalledEntry> = HashMap::new();
     let mut dir_order: Vec<FileId> = vec![FileId(0)];
     let mut list_end: Option<ListEnd> = None;
     let mut seen_scanned_entries: u64 = 0;
     let mut seen_scanned_bytes: u64 = 0;
+
+    let (job_tx, job_rx) = mpsc::channel::<FileTransferJob>(128);
+    let transfer_handle = if ctx.options.dry_run {
+        drop(job_rx);
+        None
+    } else {
+        let transfer_ctx = ctx.clone();
+        let transfer_dirs = dir_table.clone();
+        let transfer_ids = id_map.clone();
+        let sig_meter = sig_meter.clone();
+        let apply_meter = apply_meter.clone();
+        let installed = installed_shared.clone();
+        Some(tokio::spawn(async move {
+            execute_transfers_streaming(
+                transfer_ctx,
+                transfer_dirs,
+                transfer_ids,
+                job_rx,
+                sig_meter,
+                apply_meter,
+                installed,
+            )
+            .await
+        }))
+    };
 
     let compare_t0 = Instant::now();
 
@@ -610,11 +672,15 @@ pub async fn run_receiver(
                 return Err(EngineError::Protocol("duplicate Begin frame".into()));
             }
             ListFrame::IdMap { users, groups } => {
-                for (u, n) in users {
-                    id_map.users.insert(u, n);
+                if let Ok(mut map) = id_map.users.write() {
+                    for (u, n) in users {
+                        map.insert(u, n);
+                    }
                 }
-                for (g, n) in groups {
-                    id_map.groups.insert(g, n);
+                if let Ok(mut map) = id_map.groups.write() {
+                    for (g, n) in groups {
+                        map.insert(g, n);
+                    }
                 }
             }
             ListFrame::SourceError { dir, name, message } => {
@@ -681,7 +747,7 @@ pub async fn run_receiver(
                     let entries = partial_dir_entries.remove(&dir_id).unwrap_or_default();
                     let new_dirs = compare_directory(
                         &ctx,
-                        &mut dir_table,
+                        &dir_table,
                         &id_map,
                         &filters,
                         fs_caps,
@@ -693,11 +759,12 @@ pub async fn run_receiver(
                             None
                         },
                         &compare_meter,
-                        &mut transfer_jobs,
+                        &job_tx,
                         &mut pending_deletes,
                         &mut pending_hard_links,
-                        &mut installed_map,
-                    )?;
+                        &installed_shared,
+                    )
+                    .await?;
                     for nd in new_dirs {
                         compared_dirs.insert(nd);
                         dir_order.push(nd);
@@ -740,27 +807,15 @@ pub async fn run_receiver(
     let _ = dec_handle.await;
     let _ = list_pump.await;
 
-    // Execute all file transfers (unless dry-run).
-    let dir_table = Arc::new(dir_table);
-    let id_map = Arc::new(id_map);
-    let installed_shared = Arc::new(Mutex::new(installed_map));
-
-    if !ctx.options.dry_run && !transfer_jobs.is_empty() {
-        ctx.events.emit(Event::Phase(Phase::Transferring));
-        let xfer_t0 = Instant::now();
-        execute_transfers(
-            &ctx,
-            &dir_table,
-            &id_map,
-            transfer_jobs,
-            &sig_meter,
-            &apply_meter,
-            &installed_shared,
-        )
-        .await?;
+    // Close the bounded job queue; the scheduler drains any final partial batch.
+    drop(job_tx);
+    if let Some(handle) = transfer_handle {
+        let transfer_us = handle
+            .await
+            .map_err(|e| EngineError::Protocol(format!("transfer scheduler panic: {e}")))??;
         ctx.stats
             .phase_transfer_us
-            .store(xfer_t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+            .store(transfer_us, Ordering::Relaxed);
     }
 
     // Create deferred hard links now that target files have been installed.
@@ -889,7 +944,7 @@ fn validate_listing(
             "DirListing exceeds MAX_ENTRIES_PER_LISTING".into(),
         ));
     }
-    let Some(parent_info) = dir_table.dirs.get(&dl.dir) else {
+    let Some(parent_info) = dir_table.dir_info(dl.dir) else {
         return Err(EngineError::Protocol(format!(
             "DirListing for unknown directory FileId({})",
             dl.dir.0
@@ -935,9 +990,9 @@ fn validate_listing(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compare_directory(
+async fn compare_directory(
     ctx: &SessionCtx,
-    dir_table: &mut DirTable,
+    dir_table: &DirTable,
     id_map: &RemoteIdMap,
     filters: &FilterSet,
     fs_caps: FsCaps,
@@ -945,44 +1000,38 @@ fn compare_directory(
     source_entries: Vec<(FileId, Entry)>,
     rename_override: Option<&[u8]>,
     compare_meter: &StageMeter,
-    transfer_jobs: &mut Vec<FileTransferJob>,
+    job_tx: &mpsc::Sender<FileTransferJob>,
     pending_deletes: &mut Vec<PendingDelete>,
     pending_hard_links: &mut Vec<PendingHardLink>,
-    installed_map: &mut HashMap<FileId, InstalledEntry>,
+    installed_map: &Arc<Mutex<HashMap<FileId, InstalledEntry>>>,
 ) -> Result<Vec<FileId>, EngineError> {
-    let dir_virtual = dir_table
-        .dirs
-        .get(&dir_id)
-        .map(|d| d.virtual_absent)
-        .unwrap_or(false);
-    let dir_depth = dir_table.dirs.get(&dir_id).map(|d| d.depth).unwrap_or(0);
+    let dir_info = dir_table.dir_info(dir_id);
+    let dir_virtual = dir_info.as_ref().map(|d| d.virtual_absent).unwrap_or(false);
+    let dir_depth = dir_info.as_ref().map(|d| d.depth).unwrap_or(0);
 
     let dir_fd = if dir_virtual {
         None
     } else {
-        Some(dir_table.open_dir_fd(dir_id).map_err(|e| {
-            EngineError::Io {
-                op: "open",
-                path: escape_display(
-                    dir_table
-                        .dirs
-                        .get(&dir_id)
-                        .map(|d| d.rel_path.as_slice())
-                        .unwrap_or(b""),
-                ),
-                source: e,
-            }
+        let rel_path = dir_info
+            .as_ref()
+            .map(|info| info.rel_path.clone())
+            .unwrap_or_default();
+        Some(dir_table.open_dir_fd(dir_id).map_err(|e| EngineError::Io {
+            op: "open",
+            path: escape_display(&rel_path),
+            source: e,
         })?)
     };
 
     // Read existing destination directory entries.
     let mut dest_raw = Vec::new();
     if let Some(ref fd) = dir_fd
-        && let Err(e) = ctx.fs.read_dir(fd.as_fd(), &mut dest_raw)
+        && let Err(e) = ctx
+            .fs
+            .read_dir_parallel(fd.as_fd(), &mut dest_raw, ctx.tuning.io_threads)
     {
         let p = dir_table
-            .dirs
-            .get(&dir_id)
+            .dir_info(dir_id)
             .map(|d| d.rel_path.clone())
             .unwrap_or_default();
         ctx.stats
@@ -1224,7 +1273,7 @@ fn compare_directory(
                 .map(|d| d.name.clone())
                 .unwrap_or_else(|| dest_name.clone());
 
-            dir_table.dirs.insert(
+            dir_table.insert_dir(
                 fid,
                 DirInfo {
                     parent: Some(dir_id),
@@ -1581,13 +1630,15 @@ fn compare_directory(
                     .up_to_date_bytes
                     .fetch_add(entry.size, Ordering::Relaxed);
 
-                installed_map.insert(
-                    fid,
-                    InstalledEntry {
-                        dir_id,
-                        name: d.name.clone(),
-                    },
-                );
+                if let Ok(mut installed) = installed_map.lock() {
+                    installed.insert(
+                        fid,
+                        InstalledEntry {
+                            dir_id,
+                            name: dest_name.clone(),
+                        },
+                    );
+                }
 
                 // Check metadata-only updates
                 let change = check_and_apply_meta_only(
@@ -1735,7 +1786,7 @@ fn compare_directory(
 
         let target_name = existing_file.map(|d| d.name.clone()).unwrap_or(dest_name);
 
-        transfer_jobs.push(FileTransferJob {
+        let job = FileTransferJob {
             file_id: fid,
             dir_id,
             dest_name: target_name,
@@ -1753,7 +1804,8 @@ fn compare_directory(
             dest_mode: existing_file.map(|d| d.mode),
             mode,
             checksum_have,
-        });
+        };
+        job_tx.send(job).await.map_err(|_| EngineError::Canceled)?;
     }
 
     // Stale partial files whose source entry no longer exists (§8.9).
@@ -1867,105 +1919,262 @@ fn check_and_apply_meta_only(
     Some(ch)
 }
 
-async fn execute_transfers(
+enum TransferWorkUnit {
+    Batch(Vec<FileTransferJob>),
+    Single(Box<FileTransferJob>),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_transfer_unit(
     ctx: &SessionCtx,
     dir_table: &Arc<DirTable>,
     id_map: &Arc<RemoteIdMap>,
-    jobs: Vec<FileTransferJob>,
+    semaphore: &Arc<Semaphore>,
+    join_set: &mut tokio::task::JoinSet<Result<(), EngineError>>,
     sig_meter: &Arc<StageMeter>,
     apply_meter: &Arc<StageMeter>,
     installed: &Arc<Mutex<HashMap<FileId, InstalledEntry>>>,
+    re_request: &Arc<Mutex<Vec<FileTransferJob>>>,
+    unit: TransferWorkUnit,
 ) -> Result<(), EngineError> {
-    // Group batch items into batches (up to 256 files or 4 MiB); keep Whole and Delta individual.
-    enum WorkUnit {
-        Batch(Vec<FileTransferJob>),
-        Single(Box<FileTransferJob>),
-    }
-
-    let mut units: Vec<WorkUnit> = Vec::new();
-    let mut cur_batch: Vec<FileTransferJob> = Vec::new();
-    let mut cur_bytes = 0u64;
-
-    for job in jobs {
-        if job.mode == TransferMode::Batch {
-            if !cur_batch.is_empty()
-                && (cur_batch.len() >= BATCH_MAX_FILES
-                    || cur_bytes + job.entry.size > BATCH_MAX_BYTES)
-            {
-                units.push(WorkUnit::Batch(std::mem::take(&mut cur_batch)));
-                cur_bytes = 0;
+    let permit = tokio::select! {
+        biased;
+        _ = ctx.cancel.cancelled() => return Err(EngineError::Canceled),
+        permit = semaphore.clone().acquire_owned() => permit.map_err(|_| EngineError::Canceled)?,
+    };
+    let t_ctx = ctx.clone();
+    let t_dirs = dir_table.clone();
+    let t_ids = id_map.clone();
+    let t_sig = sig_meter.clone();
+    let t_apply = apply_meter.clone();
+    let t_inst = installed.clone();
+    let t_rereq = re_request.clone();
+    join_set.spawn(async move {
+        let _permit = permit;
+        match unit {
+            TransferWorkUnit::Batch(batch) => {
+                t_ctx
+                    .stats
+                    .xfer_batch_streams
+                    .fetch_add(1, Ordering::Relaxed);
+                run_batch_transfer(t_ctx, t_dirs, t_ids, batch, t_apply, t_inst, t_rereq).await
             }
-            cur_bytes += job.entry.size;
-            cur_batch.push(job);
-        } else {
-            units.push(WorkUnit::Single(Box::new(job)));
+            TransferWorkUnit::Single(job) => {
+                run_single_transfer(
+                    t_ctx, t_dirs, t_ids, *job, t_sig, t_apply, t_inst, t_rereq, 0,
+                )
+                .await
+            }
         }
-    }
-    if !cur_batch.is_empty() {
-        units.push(WorkUnit::Batch(cur_batch));
-    }
+    });
+    Ok(())
+}
 
+fn check_transfer_result(
+    result: Result<Result<(), EngineError>, tokio::task::JoinError>,
+) -> Result<(), EngineError> {
+    match result {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(error),
+        Err(error) => Err(EngineError::Protocol(format!(
+            "transfer worker panic: {error}"
+        ))),
+    }
+}
+
+async fn execute_transfers_streaming(
+    ctx: SessionCtx,
+    dir_table: Arc<DirTable>,
+    id_map: Arc<RemoteIdMap>,
+    mut jobs: mpsc::Receiver<FileTransferJob>,
+    sig_meter: Arc<StageMeter>,
+    apply_meter: Arc<StageMeter>,
+    installed: Arc<Mutex<HashMap<FileId, InstalledEntry>>>,
+) -> Result<u64, EngineError> {
     let concurrency = (ctx.options.jobs.min(ctx.tuning.max_transfer_streams)).max(1) as usize;
-    let sem = Arc::new(Semaphore::new(concurrency));
+    let semaphore = Arc::new(Semaphore::new(concurrency));
     let mut join_set = tokio::task::JoinSet::new();
     let re_request: Arc<Mutex<Vec<FileTransferJob>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut batch = Vec::new();
+    let mut batch_bytes = 0u64;
+    let mut batch_deadline: Option<tokio::time::Instant> = None;
+    let mut channel_closed = false;
+    let mut first_transfer: Option<Instant> = None;
 
-    for unit in units {
-        if ctx.cancel.is_cancelled() {
-            return Err(EngineError::Canceled);
+    loop {
+        if let Some(result) = join_set.try_join_next() {
+            check_transfer_result(result)?;
+            continue;
         }
-        let permit = sem
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| EngineError::Canceled)?;
-        let t_ctx = ctx.clone();
-        let t_dirs = dir_table.clone();
-        let t_ids = id_map.clone();
-        let t_sig = sig_meter.clone();
-        let t_apply = apply_meter.clone();
-        let t_inst = installed.clone();
-        let t_rereq = re_request.clone();
+        if channel_closed && batch.is_empty() {
+            break;
+        }
 
-        join_set.spawn(async move {
-            let _permit = permit;
-            match unit {
-                WorkUnit::Batch(batch) => {
-                    t_ctx
-                        .stats
-                        .xfer_batch_streams
-                        .fetch_add(1, Ordering::Relaxed);
-                    run_batch_transfer(t_ctx, t_dirs, t_ids, batch, t_apply, t_inst, t_rereq).await
+        let next = if batch.is_empty() || channel_closed {
+            tokio::select! {
+                biased;
+                _ = ctx.cancel.cancelled() => return Err(EngineError::Canceled),
+                result = join_set.join_next(), if !join_set.is_empty() => {
+                    check_transfer_result(result.ok_or(EngineError::Canceled)?)?;
+                    continue;
                 }
-                WorkUnit::Single(job) => {
-                    run_single_transfer(
-                        t_ctx, t_dirs, t_ids, *job, t_sig, t_apply, t_inst, t_rereq, 0,
-                    )
-                    .await
-                }
+                job = jobs.recv(), if !channel_closed => job,
+                else => None,
             }
-        });
-    }
+        } else {
+            let flush_at = batch_deadline
+                .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_millis(50));
+            tokio::select! {
+                biased;
+                _ = ctx.cancel.cancelled() => return Err(EngineError::Canceled),
+                result = join_set.join_next(), if !join_set.is_empty() => {
+                    check_transfer_result(result.ok_or(EngineError::Canceled)?)?;
+                    continue;
+                }
+                job = jobs.recv(), if !channel_closed => job,
+                _ = tokio::time::sleep_until(flush_at) => {
+                    let pending = std::mem::take(&mut batch);
+                    batch_bytes = 0;
+                    batch_deadline = None;
+                    dispatch_transfer_unit(
+                        &ctx, &dir_table, &id_map, &semaphore, &mut join_set,
+                        &sig_meter, &apply_meter, &installed, &re_request,
+                        TransferWorkUnit::Batch(pending),
+                    ).await?;
+                    continue;
+                }
+                else => None,
+            }
+        };
 
-    while let Some(res) = join_set.join_next().await {
-        match res {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(e),
-            Err(e) => return Err(EngineError::Protocol(format!("transfer worker panic: {e}"))),
+        let Some(job) = next else {
+            if !channel_closed {
+                channel_closed = true;
+            }
+            if !batch.is_empty() {
+                let pending = std::mem::take(&mut batch);
+                batch_bytes = 0;
+                batch_deadline = None;
+                dispatch_transfer_unit(
+                    &ctx,
+                    &dir_table,
+                    &id_map,
+                    &semaphore,
+                    &mut join_set,
+                    &sig_meter,
+                    &apply_meter,
+                    &installed,
+                    &re_request,
+                    TransferWorkUnit::Batch(pending),
+                )
+                .await?;
+            }
+            continue;
+        };
+
+        if first_transfer.is_none() {
+            first_transfer = Some(Instant::now());
+            if !ctx.events.counters.scan_done.load(Ordering::Relaxed) {
+                ctx.events
+                    .counters
+                    .early_transfer_starts
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            ctx.events.emit(Event::Phase(Phase::Transferring));
+        }
+        if job.mode == TransferMode::Batch {
+            if !batch.is_empty()
+                && (batch.len() >= BATCH_MAX_FILES
+                    || batch_bytes.saturating_add(job.entry.size) > BATCH_MAX_BYTES)
+            {
+                let pending = std::mem::take(&mut batch);
+                batch_bytes = 0;
+                batch_deadline = None;
+                dispatch_transfer_unit(
+                    &ctx,
+                    &dir_table,
+                    &id_map,
+                    &semaphore,
+                    &mut join_set,
+                    &sig_meter,
+                    &apply_meter,
+                    &installed,
+                    &re_request,
+                    TransferWorkUnit::Batch(pending),
+                )
+                .await?;
+            }
+            if batch.is_empty() {
+                batch_deadline = Some(tokio::time::Instant::now() + Duration::from_millis(50));
+            }
+            batch_bytes = batch_bytes.saturating_add(job.entry.size);
+            batch.push(job);
+            if batch.len() >= BATCH_MAX_FILES || batch_bytes >= BATCH_MAX_BYTES {
+                let pending = std::mem::take(&mut batch);
+                batch_bytes = 0;
+                batch_deadline = None;
+                dispatch_transfer_unit(
+                    &ctx,
+                    &dir_table,
+                    &id_map,
+                    &semaphore,
+                    &mut join_set,
+                    &sig_meter,
+                    &apply_meter,
+                    &installed,
+                    &re_request,
+                    TransferWorkUnit::Batch(pending),
+                )
+                .await?;
+            }
+        } else {
+            if !batch.is_empty() {
+                let pending = std::mem::take(&mut batch);
+                batch_bytes = 0;
+                batch_deadline = None;
+                dispatch_transfer_unit(
+                    &ctx,
+                    &dir_table,
+                    &id_map,
+                    &semaphore,
+                    &mut join_set,
+                    &sig_meter,
+                    &apply_meter,
+                    &installed,
+                    &re_request,
+                    TransferWorkUnit::Batch(pending),
+                )
+                .await?;
+            }
+            dispatch_transfer_unit(
+                &ctx,
+                &dir_table,
+                &id_map,
+                &semaphore,
+                &mut join_set,
+                &sig_meter,
+                &apply_meter,
+                &installed,
+                &re_request,
+                TransferWorkUnit::Single(Box::new(job)),
+            )
+            .await?;
         }
     }
 
-    // Re-request any files that changed during read once (§8.13).
+    while let Some(result) = join_set.join_next().await {
+        check_transfer_result(result)?;
+    }
+
     let mut retries = re_request
         .lock()
-        .map(|mut g| std::mem::take(&mut *g))
+        .map(|mut guard| std::mem::take(&mut *guard))
         .unwrap_or_default();
     for mut job in retries.drain(..) {
         if ctx.cancel.is_cancelled() {
             return Err(EngineError::Canceled);
         }
         job.mode = TransferMode::Whole;
-        let dummy = Arc::new(Mutex::new(Vec::new()));
         run_single_transfer(
             ctx.clone(),
             dir_table.clone(),
@@ -1974,13 +2183,15 @@ async fn execute_transfers(
             sig_meter.clone(),
             apply_meter.clone(),
             installed.clone(),
-            dummy,
+            Arc::new(Mutex::new(Vec::new())),
             1,
         )
         .await?;
     }
 
-    Ok(())
+    Ok(first_transfer
+        .map(|started| started.elapsed().as_micros() as u64)
+        .unwrap_or_default())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2208,6 +2419,22 @@ async fn run_single_transfer(
         ));
         let t0 = Instant::now();
 
+        if (job.mode == TransferMode::Whole
+            || (job.mode == TransferMode::Delta && ctx.options.whole_file))
+            && try_local_copy(
+                ctx.clone(),
+                dir_table.clone(),
+                id_map.clone(),
+                job.clone(),
+                installed.clone(),
+                active_guard.clone(),
+            )
+            .await?
+        {
+            drop(active_guard);
+            return Ok(());
+        }
+
         // Build basis signatures if Delta mode.
         let mut basis_files: Vec<File> = Vec::new();
         let mut basis_index = BasisIndex::default();
@@ -2222,7 +2449,9 @@ async fn run_single_transfer(
             let src_size = job.entry.size;
             let fs = ctx.fs.clone();
             let stats = ctx.stats.clone();
+            let event_counters = ctx.events.counters.clone();
             let sm = sig_meter.clone();
+            let sig_cache = ctx.sig_cache.clone();
 
             let sig_res = tokio::task::spawn_blocking(move || {
                 let params = ChunkParams::for_size(src_size);
@@ -2239,7 +2468,20 @@ async fn run_single_transfer(
                         if let Ok(f) = open_file_ro(dfd.as_fd(), &name) {
                             fs.advise_sequential(f.as_fd());
                             let t_s = Instant::now();
-                            if let Ok((bytes, sigs)) = build_signature(&f, params) {
+                            let cached = sig_cache
+                                .as_ref()
+                                .and_then(|cache| cache.load(&f, params).ok().flatten());
+                            let cache_hit = cached.is_some();
+                            let signature_result = match cached {
+                                Some(signatures) => Ok((0, signatures)),
+                                None => build_signature(&f, params),
+                            };
+                            if let Ok((bytes, sigs)) = signature_result {
+                                if cache_hit {
+                                    event_counters
+                                        .signature_cache_hits
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
                                 stats.cpu_hash_bytes.fetch_add(bytes, Ordering::Relaxed);
                                 stats
                                     .cpu_hash_us
@@ -2422,6 +2664,9 @@ async fn run_single_transfer(
                     t0.elapsed(),
                     &installed,
                 );
+                if !changed_during_read {
+                    cache_installed_signature(&ctx, &dir_table, &job).await;
+                }
                 if changed_during_read {
                     if changed_attempt == 0 {
                         if let Ok(mut g) = re_request.lock() {
@@ -2522,6 +2767,262 @@ async fn run_single_transfer(
     }
 }
 
+async fn try_local_copy(
+    ctx: SessionCtx,
+    dir_table: Arc<DirTable>,
+    id_map: Arc<RemoteIdMap>,
+    job: FileTransferJob,
+    installed: Arc<Mutex<HashMap<FileId, InstalledEntry>>>,
+    active: Arc<crate::events::ActiveGuard>,
+) -> Result<bool, EngineError> {
+    let Some(local) = ctx.local.clone() else {
+        return Ok(false);
+    };
+    tokio::task::spawn_blocking(move || {
+        let Some(source) = local.resolve(job.file_id) else {
+            return Ok(false);
+        };
+        if source.kind != EntryKind::File || source.components.is_empty() {
+            return Ok(false);
+        }
+        let leaf = source.components.last().cloned().unwrap_or_default();
+        let parent_components: Vec<&[u8]> = source.components[..source.components.len() - 1]
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let source_dir = source
+            .root
+            .open_dir(&parent_components, None)
+            .map_err(|error| EngineError::Io {
+                op: "open local source directory",
+                path: escape_display(&job.rel_path),
+                source: error,
+            })?;
+        let source_file =
+            open_file_ro(source_dir.as_fd(), &leaf).map_err(|error| EngineError::Io {
+                op: "open local source",
+                path: escape_display(&job.rel_path),
+                source: error,
+            })?;
+        let before = fstat(source_file.as_fd()).map_err(|error| EngineError::Io {
+            op: "stat local source",
+            path: escape_display(&job.rel_path),
+            source: error,
+        })?;
+        if !source_matches_entry(before, &job.entry) {
+            return Ok(false);
+        }
+        let dir_fd = dir_table
+            .open_dir_fd(job.dir_id)
+            .map_err(|error| EngineError::Io {
+                op: "open destination directory",
+                path: escape_display(&job.rel_path),
+                source: error,
+            })?;
+        let temp_name = temp_name_for(&job.dest_name);
+        let cloned = ctx
+            .fs
+            .reflink(source_file.as_fd(), dir_fd.as_fd(), &temp_name)
+            .unwrap_or(false);
+        if job.mode == TransferMode::Delta && !cloned {
+            return Ok(false);
+        }
+        let output = if cloned {
+            open_file_rw(dir_fd.as_fd(), &temp_name)
+        } else {
+            open_file_temp(dir_fd.as_fd(), &temp_name)
+        }
+        .map_err(|error| EngineError::Io {
+            op: "create local destination temporary file",
+            path: escape_display(&job.rel_path),
+            source: error,
+        })?;
+        if !cloned {
+            let _ = ctx.fs.preallocate(output.as_fd(), job.entry.size);
+            let mut offset = 0u64;
+            while offset < job.entry.size {
+                if ctx.cancel.is_cancelled() {
+                    let _ = unlink_at(dir_fd.as_fd(), &temp_name, false);
+                    return Err(EngineError::Canceled);
+                }
+                let copied = match ctx.fs.copy_range(
+                    source_file.as_fd(),
+                    offset,
+                    output.as_fd(),
+                    offset,
+                    job.entry.size - offset,
+                ) {
+                    Ok(copied) => copied,
+                    Err(source) => {
+                        let _ = unlink_at(dir_fd.as_fd(), &temp_name, false);
+                        return Err(EngineError::Io {
+                            op: "copy local source",
+                            path: escape_display(&job.rel_path),
+                            source,
+                        });
+                    }
+                };
+                if copied == 0 {
+                    let _ = unlink_at(dir_fd.as_fd(), &temp_name, false);
+                    return Err(EngineError::Io {
+                        op: "copy local source",
+                        path: escape_display(&job.rel_path),
+                        source: io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "source ended before the listed size",
+                        ),
+                    });
+                }
+                offset += copied;
+                active.set_done(offset);
+            }
+            ctx.stats
+                .disk_read_bytes
+                .fetch_add(job.entry.size, Ordering::Relaxed);
+            ctx.stats
+                .disk_write_bytes
+                .fetch_add(job.entry.size, Ordering::Relaxed);
+            ctx.stats.disk_read_ops.fetch_add(1, Ordering::Relaxed);
+            ctx.stats.disk_write_ops.fetch_add(1, Ordering::Relaxed);
+        }
+        if cloned {
+            active.set_done(job.entry.size);
+        }
+        let after = match fstat(source_file.as_fd()) {
+            Ok(stat) => stat,
+            Err(source) => {
+                drop(output);
+                let _ = unlink_at(dir_fd.as_fd(), &temp_name, false);
+                return Err(EngineError::Io {
+                    op: "restat local source",
+                    path: escape_display(&job.rel_path),
+                    source,
+                });
+            }
+        };
+        if !source_matches_entry(after, &job.entry)
+            || before.dev != after.dev
+            || before.ino != after.ino
+            || before.size != after.size
+            || before.mtime.secs != after.mtime.secs
+            || before.mtime.nanos != after.mtime.nanos
+        {
+            drop(output);
+            let _ = unlink_at(dir_fd.as_fd(), &temp_name, false);
+            return Ok(false);
+        }
+        if let Err(source) = output.set_len(job.entry.size) {
+            let _ = unlink_at(dir_fd.as_fd(), &temp_name, false);
+            return Err(EngineError::Io {
+                op: "size local destination",
+                path: escape_display(&job.rel_path),
+                source,
+            });
+        }
+        let started = Instant::now();
+        install_temp_file(
+            &ctx,
+            &job,
+            &id_map,
+            dir_fd.as_fd(),
+            &temp_name,
+            output,
+            job.entry.mtime,
+        )
+        .map_err(|error| EngineError::Io {
+            op: "install local destination",
+            path: escape_display(&job.rel_path),
+            source: error,
+        })?;
+        if let Some(cache) = ctx.sig_cache.clone() {
+            store_installed_signature(cache, ctx.fs.clone(), ctx.stats.clone(), &dir_table, &job);
+        }
+        ctx.events
+            .counters
+            .local_copy_files
+            .fetch_add(1, Ordering::Relaxed);
+        ctx.events
+            .counters
+            .transferred_bytes
+            .fetch_add(job.entry.size, Ordering::Relaxed);
+        record_installed(
+            &ctx,
+            &job,
+            TransferMode::Whole,
+            job.entry.size,
+            0,
+            job.entry.size,
+            started.elapsed(),
+            &installed,
+        );
+        Ok(true)
+    })
+    .await
+    .map_err(|error| EngineError::Protocol(format!("local copy worker panic: {error}")))?
+}
+
+fn source_matches_entry(stat: srsync_fs::RawStat, entry: &Entry) -> bool {
+    stat.kind == EntryKind::File
+        && stat.size == entry.size
+        && stat.mtime.secs == entry.mtime.secs
+        && stat.mtime.nanos == entry.mtime.nanos
+}
+
+async fn cache_installed_signature(
+    ctx: &SessionCtx,
+    dir_table: &Arc<DirTable>,
+    job: &FileTransferJob,
+) {
+    let Some(cache) = ctx.sig_cache.clone() else {
+        return;
+    };
+    let fs = ctx.fs.clone();
+    let stats = ctx.stats.clone();
+    let dir_table = dir_table.clone();
+    let job = job.clone();
+    let path = escape_display(&job.rel_path);
+    if tokio::task::spawn_blocking(move || {
+        store_installed_signature(cache, fs, stats, &dir_table, &job)
+    })
+    .await
+    .is_err()
+    {
+        tracing::debug!(path = %path, "signature cache worker failed");
+    }
+}
+
+fn store_installed_signature(
+    cache: Arc<crate::SigCache>,
+    fs: Arc<dyn PlatformFs>,
+    stats: Arc<crate::StatsCollector>,
+    dir_table: &DirTable,
+    job: &FileTransferJob,
+) {
+    if job.entry.size < DELTA_MIN_SIZE {
+        return;
+    }
+    let Ok(dir_fd) = dir_table.open_dir_fd(job.dir_id) else {
+        return;
+    };
+    let Ok(file) = open_file_ro(dir_fd.as_fd(), &job.dest_name) else {
+        return;
+    };
+    fs.advise_sequential(file.as_fd());
+    let params = ChunkParams::for_size(job.entry.size);
+    let started = Instant::now();
+    if let Ok((bytes, signatures)) = build_signature(&file, params) {
+        stats.disk_read_bytes.fetch_add(bytes, Ordering::Relaxed);
+        stats.disk_read_ops.fetch_add(1, Ordering::Relaxed);
+        stats.cpu_hash_bytes.fetch_add(bytes, Ordering::Relaxed);
+        stats
+            .cpu_hash_us
+            .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        if let Err(error) = cache.store(&file, params, &signatures) {
+            tracing::debug!(path = %escape_display(&job.rel_path), %error, "could not update signature cache");
+        }
+    }
+}
+
 enum ApplyOutcome {
     Installed {
         logical: u64,
@@ -2545,6 +3046,7 @@ struct LazyOutput<'a> {
     identity_prefix: u64,
     written: u64,
     has_existing_basis0: bool,
+    cloned_basis0: bool,
     expected_size: u64,
     fs: &'a dyn PlatformFs,
 }
@@ -2564,6 +3066,7 @@ impl<'a> LazyOutput<'a> {
             identity_prefix: 0,
             written: 0,
             has_existing_basis0,
+            cloned_basis0: false,
             expected_size,
             fs,
         }
@@ -2592,15 +3095,32 @@ impl<'a> LazyOutput<'a> {
         if self.file.is_some() {
             return Ok(());
         }
-        let mut f = open_file_temp(self.dir_fd, &self.tmp_name)?;
-        let _ = self.fs.preallocate(f.as_fd(), self.expected_size);
+        let cloned = if let Some(basis) = basis0 {
+            self.fs
+                .reflink(basis.as_fd(), self.dir_fd, &self.tmp_name)?
+        } else {
+            false
+        };
+        let mut f = if cloned {
+            open_file_rw(self.dir_fd, &self.tmp_name)?
+        } else {
+            open_file_temp(self.dir_fd, &self.tmp_name)?
+        };
+        if !cloned {
+            let _ = self.fs.preallocate(f.as_fd(), self.expected_size);
+        }
         if self.identity_prefix > 0 {
             let b0 =
                 basis0.ok_or_else(|| io::Error::other("missing basis 0 during materialise"))?;
-            copy_from_basis_hashing(b0, 0, self.identity_prefix, &mut f, hasher)?;
+            if cloned {
+                hash_basis_region(b0, 0, self.identity_prefix, hasher)?;
+            } else {
+                copy_from_basis_hashing(b0, 0, self.identity_prefix, &mut f, hasher)?;
+            }
             self.written += self.identity_prefix;
             self.identity_prefix = 0;
         }
+        self.cloned_basis0 = cloned;
         self.file = Some(f);
         Ok(())
     }
@@ -2610,6 +3130,7 @@ impl<'a> LazyOutput<'a> {
             .file
             .as_mut()
             .ok_or_else(|| io::Error::other("LazyOutput not materialised"))?;
+        f.seek(SeekFrom::Start(self.written))?;
         f.write_all(data)?;
         self.written += data.len() as u64;
         Ok(())
@@ -2638,6 +3159,31 @@ impl<'a> LazyOutput<'a> {
             let _ = unlink_at(self.dir_fd, &self.tmp_name, false);
         }
     }
+}
+
+fn hash_basis_region(
+    basis: &File,
+    mut offset: u64,
+    len: u64,
+    hasher: &mut blake3::Hasher,
+) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let mut remaining = len;
+    let mut buffer = vec![0u8; (len.min(1 << 20) as usize).max(1)];
+    while remaining > 0 {
+        let want = (remaining as usize).min(buffer.len());
+        let read = basis.read_at(&mut buffer[..want], offset)?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "basis file changed while hashing",
+            ));
+        }
+        hasher.update(&buffer[..read]);
+        offset += read as u64;
+        remaining -= read as u64;
+    }
+    Ok(())
 }
 
 fn copy_from_basis_hashing(
@@ -2804,11 +3350,33 @@ fn apply_opened_file<R: Read>(
                         out.discard();
                         return Err(EngineError::Protocol("basis file missing".into()));
                     };
+                    if out.cloned_basis0 && basis == 0 && off == progress_done {
+                        if let Err(e) = hash_basis_region(bf, off, len, &mut hasher) {
+                            out.handle_interrupt(ctx.options.partial, &job.dest_name, &ctx.stats);
+                            return Ok(ApplyOutcome::DestError(e));
+                        }
+                        out.written += len;
+                        ctx.stats.disk_read_bytes.fetch_add(len, Ordering::Relaxed);
+                        matched += len;
+                        progress_done += len;
+                        ctx.events
+                            .counters
+                            .transferred_bytes
+                            .fetch_add(len, Ordering::Relaxed);
+                        if let Some(active) = active {
+                            active.set_done(progress_done);
+                        }
+                        continue;
+                    }
                     let Some(dst_f) = out.file.as_mut() else {
                         out.discard();
                         return Err(EngineError::Protocol("output not materialised".into()));
                     };
                     let t_w = Instant::now();
+                    if let Err(e) = dst_f.seek(SeekFrom::Start(out.written)) {
+                        out.handle_interrupt(ctx.options.partial, &job.dest_name, &ctx.stats);
+                        return Ok(ApplyOutcome::DestError(e));
+                    }
                     if let Err(e) = copy_from_basis_hashing(bf, off, len, dst_f, &mut hasher) {
                         out.handle_interrupt(ctx.options.partial, &job.dest_name, &ctx.stats);
                         return Ok(ApplyOutcome::DestError(e));
@@ -2881,70 +3449,20 @@ fn apply_opened_file<R: Read>(
                     out.discard();
                     return Ok(ApplyOutcome::VerifyFailed);
                 }
+                if let Some(file) = out.file.as_mut()
+                    && let Err(error) = file.set_len(len)
+                {
+                    out.discard();
+                    return Ok(ApplyOutcome::DestError(error));
+                }
 
-                // Install sequence (§8.7): fchown -> fchmod -> xattrs -> futimens -> fsync -> renameat -> unlink partial.
                 let Some(file) = out.file.take() else {
                     return Ok(ApplyOutcome::VerifyFailed);
                 };
-                if ctx.receive_policy.force_uid.is_some()
-                    || ctx.receive_policy.force_gid.is_some()
-                    || ctx.options.preserve.owner
-                    || ctx.options.preserve.group
+                if let Err(error) =
+                    install_temp_file(ctx, job, id_map, dir_fd.as_fd(), &out.tmp_name, file, mtime)
                 {
-                    let uid = (ctx.receive_policy.force_uid.is_some()
-                        || ctx.options.preserve.owner)
-                        .then(|| id_map.resolve_uid(job.entry.uid, ctx.options.numeric_ids));
-                    let gid = (ctx.receive_policy.force_gid.is_some()
-                        || ctx.options.preserve.group)
-                        .then(|| id_map.resolve_gid(job.entry.gid, ctx.options.numeric_ids));
-                    if let Err(e) = fchown(file.as_fd(), uid, gid)
-                        && e.kind() != io::ErrorKind::PermissionDenied
-                    {
-                        let _ = unlink_at(dir_fd.as_fd(), &out.tmp_name, false);
-                        return Ok(ApplyOutcome::DestError(e));
-                    }
-                }
-                if ctx.options.preserve.perms {
-                    let _ = fchmod(file.as_fd(), job.entry.mode);
-                } else {
-                    let _ = fchmod(file.as_fd(), job.entry.mode & 0o777);
-                }
-                if ctx.options.preserve.xattrs
-                    && let Some(ext) = &job.entry.extra
-                    && !ext.xattrs.is_empty()
-                {
-                    let _ = ctx.fs.set_xattrs(file.as_fd(), &ext.xattrs);
-                }
-                if ctx.options.preserve.times {
-                    let _ = futimens(file.as_fd(), mtime);
-                }
-                if ctx.options.fsync {
-                    let t_s = Instant::now();
-                    if let Err(e) = ctx.fs.sync(file.as_fd()) {
-                        let _ = unlink_at(dir_fd.as_fd(), &out.tmp_name, false);
-                        return Ok(ApplyOutcome::DestError(e));
-                    }
-                    ctx.stats
-                        .disk_fsync_us
-                        .fetch_add(t_s.elapsed().as_micros() as u64, Ordering::Relaxed);
-                }
-                drop(file);
-
-                if let Err(e) = rename_at(
-                    dir_fd.as_fd(),
-                    &out.tmp_name,
-                    dir_fd.as_fd(),
-                    &job.dest_name,
-                ) {
-                    let _ = unlink_at(dir_fd.as_fd(), &out.tmp_name, false);
-                    return Ok(ApplyOutcome::DestError(e));
-                }
-                ctx.stats.disk_renames.fetch_add(1, Ordering::Relaxed);
-
-                // Unlink partial file if one was used.
-                if let Some(ref pname) = job.partial_name {
-                    let _ = unlink_at(dir_fd.as_fd(), pname, false);
-                    ctx.stats.disk_unlinks.fetch_add(1, Ordering::Relaxed);
+                    return Ok(ApplyOutcome::DestError(error));
                 }
 
                 return Ok(ApplyOutcome::Installed {
@@ -2966,6 +3484,68 @@ fn apply_opened_file<R: Read>(
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_temp_file(
+    ctx: &SessionCtx,
+    job: &FileTransferJob,
+    id_map: &RemoteIdMap,
+    dir_fd: BorrowedFd<'_>,
+    temp_name: &[u8],
+    file: File,
+    mtime: Timestamp,
+) -> io::Result<()> {
+    let result = (|| {
+        if ctx.receive_policy.force_uid.is_some()
+            || ctx.receive_policy.force_gid.is_some()
+            || ctx.options.preserve.owner
+            || ctx.options.preserve.group
+        {
+            let uid = (ctx.receive_policy.force_uid.is_some() || ctx.options.preserve.owner)
+                .then(|| id_map.resolve_uid(job.entry.uid, ctx.options.numeric_ids));
+            let gid = (ctx.receive_policy.force_gid.is_some() || ctx.options.preserve.group)
+                .then(|| id_map.resolve_gid(job.entry.gid, ctx.options.numeric_ids));
+            if let Err(error) = fchown(file.as_fd(), uid, gid)
+                && error.kind() != io::ErrorKind::PermissionDenied
+            {
+                return Err(error);
+            }
+        }
+        if ctx.options.preserve.perms {
+            let _ = fchmod(file.as_fd(), job.entry.mode);
+        } else {
+            let _ = fchmod(file.as_fd(), job.entry.mode & 0o777);
+        }
+        if ctx.options.preserve.xattrs
+            && let Some(extra) = &job.entry.extra
+            && !extra.xattrs.is_empty()
+        {
+            let _ = ctx.fs.set_xattrs(file.as_fd(), &extra.xattrs);
+        }
+        if ctx.options.preserve.times {
+            let _ = futimens(file.as_fd(), mtime);
+        }
+        if ctx.options.fsync {
+            let started = Instant::now();
+            ctx.fs.sync(file.as_fd())?;
+            ctx.stats
+                .disk_fsync_us
+                .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        drop(file);
+        rename_at(dir_fd, temp_name, dir_fd, &job.dest_name)?;
+        ctx.stats.disk_renames.fetch_add(1, Ordering::Relaxed);
+        if let Some(partial_name) = &job.partial_name {
+            let _ = unlink_at(dir_fd, partial_name, false);
+            ctx.stats.disk_unlinks.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = unlink_at(dir_fd, temp_name, false);
+    }
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3180,7 +3760,7 @@ fn finalise_directories(
 ) {
     // Bottom-up order (deepest first).
     for &dir_id in dir_order.iter().rev() {
-        let Some(info) = dir_table.dirs.get(&dir_id) else {
+        let Some(info) = dir_table.dir_info(dir_id) else {
             continue;
         };
         if info.virtual_absent || info.protected {

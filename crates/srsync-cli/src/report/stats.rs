@@ -30,6 +30,19 @@ pub struct StatsReportJson<'a> {
     pub receiver: &'a SideStats,
     pub derived: &'a DerivedStats,
     pub bottleneck: BottleneckJson<'a>,
+    pub local_udp: Option<LocalUdpJson>,
+    pub local_copy_files: u64,
+    pub signature_cache_hits: u64,
+}
+
+#[derive(Serialize, Debug)]
+pub struct LocalUdpJson {
+    pub local_port: u16,
+    pub requested_receive_bytes: usize,
+    pub granted_receive_bytes: usize,
+    pub requested_send_bytes: usize,
+    pub granted_send_bytes: usize,
+    pub kernel_drops: Option<u64>,
 }
 
 #[derive(Serialize, Debug)]
@@ -75,6 +88,7 @@ pub fn format_two_line_summary(
 }
 
 /// Full `--stats` text report (§11.4).
+#[allow(clippy::too_many_arguments)]
 pub fn format_stats_text(
     sender: &SideStats,
     receiver: &SideStats,
@@ -82,14 +96,25 @@ pub fn format_stats_text(
     total_us: u64,
     jobs: u16,
     dry_run: bool,
+    local_copy_files: u64,
+    signature_cache_hits: u64,
 ) -> String {
     let d = compute_derived(sender, receiver, client_net, total_us);
     let verdict = attribute_bottleneck(sender, receiver, client_net, jobs);
     format_stats_text_with(
-        sender, receiver, client_net, total_us, &d, &verdict, dry_run,
+        sender,
+        receiver,
+        client_net,
+        total_us,
+        &d,
+        &verdict,
+        dry_run,
+        local_copy_files,
+        signature_cache_hits,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn format_stats_text_with(
     sender: &SideStats,
     receiver: &SideStats,
@@ -98,6 +123,8 @@ fn format_stats_text_with(
     d: &DerivedStats,
     verdict: &BottleneckVerdict,
     dry_run: bool,
+    local_copy_files: u64,
+    signature_cache_hits: u64,
 ) -> String {
     let mut out = String::new();
     let dry_tag = if dry_run { " (DRY RUN)" } else { "" };
@@ -164,6 +191,12 @@ fn format_stats_text_with(
         fmt_count(receiver.transfer.delta_files),
         fmt_count(receiver.transfer.unchanged_after_check),
     ));
+    if local_copy_files > 0 {
+        out.push_str(&format!(
+            "  Local fast copies:     {} files (bypassed transfer streams)\n",
+            fmt_count(local_copy_files),
+        ));
+    }
     out.push_str(&format!(
         "  Deleted:               {} files, {} dirs\n",
         fmt_count(receiver.deleted_files),
@@ -192,6 +225,12 @@ fn format_stats_text_with(
         fmt_bytes(receiver.transfer.list_bytes),
         fmt_bytes(sender.transfer.signature_bytes),
     ));
+    if signature_cache_hits > 0 {
+        out.push_str(&format!(
+            "  Signature cache hits:  {}\n",
+            fmt_count(signature_cache_hits),
+        ));
+    }
     if receiver.transfer.partials_used > 0
         || receiver.transfer.partials_left > 0
         || receiver.transfer.retries > 0
@@ -247,6 +286,18 @@ fn format_stats_text_with(
             net.mtu,
             net.congestion,
         ));
+        if let Some(buffers) = srsync_net::last_udp_buffer_info() {
+            out.push_str(&format!(
+                "  UDP buffers:           rx {} of {}, tx {} of {} requested\n",
+                fmt_bytes(buffers.granted_receive_bytes as u64),
+                fmt_bytes(buffers.requested_receive_bytes as u64),
+                fmt_bytes(buffers.granted_send_bytes as u64),
+                fmt_bytes(buffers.requested_send_bytes as u64),
+            ));
+            if let Some(drops) = srsync_net::udp_kernel_drops() {
+                out.push_str(&format!("  Kernel UDP drops:      {}\n", fmt_count(drops)));
+            }
+        }
         out.push_str(&format!(
             "  UDP traffic:           tx {} ({} dgrams), rx {} ({} dgrams)\n",
             fmt_bytes(net.udp_tx_bytes),
@@ -318,6 +369,8 @@ pub fn format_stats_json(
     client_net: Option<&NetStats>,
     total_us: u64,
     jobs: u16,
+    local_copy_files: u64,
+    signature_cache_hits: u64,
 ) -> Result<String, serde_json::Error> {
     let derived = compute_derived(sender, receiver, client_net, total_us);
     let verdict = attribute_bottleneck(sender, receiver, client_net, jobs);
@@ -331,6 +384,16 @@ pub fn format_stats_json(
             detail: &verdict.detail,
             suggestion: &verdict.suggestion,
         },
+        local_udp: srsync_net::last_udp_buffer_info().map(|buffers| LocalUdpJson {
+            local_port: buffers.local_port,
+            requested_receive_bytes: buffers.requested_receive_bytes,
+            granted_receive_bytes: buffers.granted_receive_bytes,
+            requested_send_bytes: buffers.requested_send_bytes,
+            granted_send_bytes: buffers.granted_send_bytes,
+            kernel_drops: srsync_net::udp_kernel_drops(),
+        }),
+        local_copy_files,
+        signature_cache_hits,
     };
     serde_json::to_string_pretty(&doc)
 }

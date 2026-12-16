@@ -326,6 +326,12 @@ pub struct SyncArgs {
     pub ipv6: bool,
     #[arg(long)]
     pub congestion: Option<String>,
+    /// QUIC per-stream receive window (8 MiB to 256 MiB)
+    #[arg(long)]
+    pub stream_window: Option<String>,
+    /// Persistent cache directory for receiver-side delta signatures
+    #[arg(long)]
+    pub signature_cache: Option<PathBuf>,
     #[arg(long)]
     pub connect_timeout: Option<String>,
     #[arg(long)]

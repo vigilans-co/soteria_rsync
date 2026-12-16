@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel as cb;
+use rayon::prelude::*;
 use srsync_delta::{BasisIndex, DeltaOpRef, compute_delta_borrowed};
 use srsync_fs::{
     IdCache, Located, PlatformFs, RawEntry, SafeRoot, escape_display, fstat, is_reserved_name,
@@ -177,6 +178,11 @@ struct WalkJob {
     root_dev: u64,
 }
 
+enum WalkReadError {
+    DepthExceeded,
+    Io(String),
+}
+
 #[derive(Default)]
 struct SharedWalkState {
     next_id: AtomicU64,
@@ -234,6 +240,9 @@ pub async fn run_sender(
         root_bases.push(base_comps);
     }
     let file_table = Arc::new(FileTable::new(roots, root_bases));
+    if let Some(local) = &ctx.local {
+        local.set_file_table(file_table.clone());
+    }
 
     // Open the unidirectional list stream first.
     let mut list_stream = ctx.link.open_uni().await.map_err(EngineError::Link)?;
@@ -432,7 +441,7 @@ fn run_walk_and_encode(
         .name("srsync-list-enc".into())
         .spawn(move || -> io::Result<()> {
             let cw = ChannelWriter::new(list_slab_tx, PUMP_SLAB);
-            const FLUSH_INTERVAL: Duration = Duration::from_millis(200);
+            const FLUSH_INTERVAL: Duration = Duration::from_millis(10);
             if use_zstd {
                 let mut enc = zstd::stream::write::Encoder::new(cw, 1)?;
                 let mut last_flush = Instant::now();
@@ -760,194 +769,221 @@ fn run_walk_and_encode(
     // BFS/DFS walk of subdirectories. Push parent listing BEFORE enqueuing children (§7.4 rule 2).
     if ctx.options.recursive && !sub_jobs.is_empty() {
         let mut queue = std::collections::VecDeque::from(sub_jobs);
-        let mut raw_buf = Vec::new();
-        while let Some(job) = queue.pop_front() {
+        let worker_count = ctx.tuning.io_threads.max(1);
+        let walk_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(worker_count)
+            .build()
+            .map_err(|error| {
+                EngineError::Protocol(format!("could not create directory scan workers: {error}"))
+            })?;
+        while !queue.is_empty() {
             if ctx.cancel.is_cancelled() {
                 break;
             }
-            if job.depth > MAX_DEPTH {
-                state.io_errors.fetch_add(1, Ordering::Relaxed);
-                let _ = metered_tx.send(ListOutItem::Frame(ListFrame::SourceError {
-                    dir: job.dir_id,
-                    name: Vec::new(),
-                    message: "directory depth exceeds 1024".into(),
-                }));
-                continue;
-            }
-            raw_buf.clear();
-            let comp_refs: Vec<&[u8]> = job.components.iter().map(Vec::as_slice).collect();
-            let dir_fd = match sources[job.source_root as usize]
-                .root
-                .open_dir(&comp_refs, None)
-            {
-                Ok(fd) => fd,
-                Err(e) => {
-                    state.io_errors.fetch_add(1, Ordering::Relaxed);
-                    ctx.stats.scan_io_errors.fetch_add(1, Ordering::Relaxed);
-                    let _ = metered_tx.send(ListOutItem::Frame(ListFrame::SourceError {
-                        dir: job.dir_id,
-                        name: Vec::new(),
-                        message: e.to_string(),
-                    }));
+            let wave_size = queue.len().min(worker_count);
+            let wave: Vec<WalkJob> = queue.drain(..wave_size).collect();
+            let wave_results: Vec<_> = walk_pool.install(|| {
+                wave.into_par_iter()
+                    .map(|job| {
+                        if job.depth > MAX_DEPTH {
+                            return (job, Err(WalkReadError::DepthExceeded));
+                        }
+                        let components: Vec<&[u8]> =
+                            job.components.iter().map(Vec::as_slice).collect();
+                        let result = sources[job.source_root as usize]
+                            .root
+                            .open_dir(&components, None)
+                            .map_err(|error| WalkReadError::Io(error.to_string()))
+                            .and_then(|dir_fd| {
+                                let mut entries = Vec::new();
+                                ctx.fs
+                                    .read_dir(dir_fd.as_fd(), &mut entries)
+                                    .map_err(|error| WalkReadError::Io(error.to_string()))?;
+                                entries.sort_by(|a, b| a.name.cmp(&b.name));
+                                let mut excluded = 0u64;
+                                entries.retain(|raw| {
+                                    if is_reserved_name(&raw.name)
+                                        || (raw.kind == EntryKind::Symlink
+                                            && !ctx.options.preserve.links)
+                                    {
+                                        return false;
+                                    }
+                                    let mut rel = Vec::with_capacity(
+                                        job.rel_prefix.len() + 1 + raw.name.len(),
+                                    );
+                                    if !job.rel_prefix.is_empty() {
+                                        rel.extend_from_slice(&job.rel_prefix);
+                                        rel.push(b'/');
+                                    }
+                                    rel.extend_from_slice(&raw.name);
+                                    let included =
+                                        filters.is_included(&rel, raw.kind == EntryKind::Dir);
+                                    if !included {
+                                        excluded = excluded.saturating_add(1);
+                                    }
+                                    included
+                                });
+                                Ok((dir_fd, entries, excluded))
+                            });
+                        (job, result)
+                    })
+                    .collect()
+            });
+
+            for (job, result) in wave_results {
+                if ctx.cancel.is_cancelled() {
+                    break;
+                }
+                let (dir_fd, mut raw_buf, excluded) = match result {
+                    Ok(value) => value,
+                    Err(WalkReadError::DepthExceeded) => {
+                        state.io_errors.fetch_add(1, Ordering::Relaxed);
+                        let _ = metered_tx.send(ListOutItem::Frame(ListFrame::SourceError {
+                            dir: job.dir_id,
+                            name: Vec::new(),
+                            message: "directory depth exceeds 1024".into(),
+                        }));
+                        continue;
+                    }
+                    Err(WalkReadError::Io(message)) => {
+                        state.io_errors.fetch_add(1, Ordering::Relaxed);
+                        ctx.stats.scan_io_errors.fetch_add(1, Ordering::Relaxed);
+                        let _ = metered_tx.send(ListOutItem::Frame(ListFrame::SourceError {
+                            dir: job.dir_id,
+                            name: Vec::new(),
+                            message,
+                        }));
+                        let _ = metered_tx.send(ListOutItem::Frame(ListFrame::Dir(DirListing {
+                            dir: job.dir_id,
+                            first: state.alloc_ids(0),
+                            entries: Vec::new(),
+                            last: true,
+                        })));
+                        continue;
+                    }
+                };
+                if excluded > 0 {
+                    ctx.stats
+                        .scan_excluded
+                        .fetch_add(excluded, Ordering::Relaxed);
+                }
+
+                let mut entries = Vec::with_capacity(raw_buf.len());
+                let mut raw_kept: Vec<RawEntry> = Vec::with_capacity(raw_buf.len());
+
+                for raw in raw_buf.drain(..) {
+                    raw_kept.push(raw);
+                }
+
+                let first_id = state.alloc_ids(raw_kept.len());
+                let mut next_children: Vec<WalkJob> = Vec::new();
+                let mut empty_child_dirs: Vec<FileId> = Vec::new();
+
+                for (i, raw) in raw_kept.into_iter().enumerate() {
+                    let fid = FileId(first_id.0 + i as u64);
+                    let extra = build_entry_extra(
+                        &ctx,
+                        dir_fd.as_fd(),
+                        &raw.name,
+                        raw.kind,
+                        raw.dev,
+                        raw.ino,
+                        raw.nlink,
+                        Some(fid),
+                        &state,
+                    );
+                    let entry = Entry {
+                        name: raw.name.clone(),
+                        kind: raw.kind,
+                        size: if raw.kind == EntryKind::File {
+                            raw.size
+                        } else {
+                            0
+                        },
+                        mtime: raw.mtime,
+                        mode: raw.mode,
+                        uid: raw.uid,
+                        gid: raw.gid,
+                        extra,
+                    };
+                    count_scanned(&ctx, &entry);
+                    scan_meter.inc_items(1);
+
+                    if raw.kind == EntryKind::Dir {
+                        file_table.register_dir(fid, Some(job.dir_id), raw.name.clone());
+                        let same_fs = !ctx.options.one_file_system || raw.dev == job.root_dev;
+                        if same_fs {
+                            let mut child_comps = job.components.clone();
+                            child_comps.push(raw.name.clone());
+                            let mut child_rel =
+                                Vec::with_capacity(job.rel_prefix.len() + 1 + raw.name.len());
+                            if !job.rel_prefix.is_empty() {
+                                child_rel.extend_from_slice(&job.rel_prefix);
+                                child_rel.push(b'/');
+                            }
+                            child_rel.extend_from_slice(&raw.name);
+                            next_children.push(WalkJob {
+                                dir_id: fid,
+                                source_root: job.source_root,
+                                components: child_comps,
+                                rel_prefix: child_rel,
+                                depth: job.depth + 1,
+                                root_dev: job.root_dev,
+                            });
+                        } else {
+                            // Different filesystem under -x: emit empty listing AFTER parent listing
+                            empty_child_dirs.push(fid);
+                        }
+                    }
+                    entries.push(entry);
+                }
+                drop(dir_fd);
+
+                file_table.register_listing(first_id, job.dir_id, job.source_root, &entries);
+
+                // Emit DirListing in chunks of <= MAX_ENTRIES_PER_LISTING
+                if entries.is_empty() {
+                    metered_tx
+                        .send(ListOutItem::Frame(ListFrame::Dir(DirListing {
+                            dir: job.dir_id,
+                            first: first_id,
+                            entries: Vec::new(),
+                            last: true,
+                        })))
+                        .map_err(|_| EngineError::Canceled)?;
+                } else {
+                    let mut offset = 0usize;
+                    while offset < entries.len() {
+                        let end = (offset + MAX_ENTRIES_PER_LISTING).min(entries.len());
+                        let is_last = end == entries.len();
+                        let slice = entries[offset..end].to_vec();
+                        emit_id_map_if_needed(&ctx, &id_cache, &state, &metered_tx, &slice)?;
+                        metered_tx
+                            .send(ListOutItem::Frame(ListFrame::Dir(DirListing {
+                                dir: job.dir_id,
+                                first: FileId(first_id.0 + offset as u64),
+                                entries: slice,
+                                last: is_last,
+                            })))
+                            .map_err(|_| EngineError::Canceled)?;
+                        offset = end;
+                    }
+                }
+
+                // Emit empty listings for -x cross-filesystem child dirs AFTER parent listing.
+                for child_fid in empty_child_dirs {
                     let _ = metered_tx.send(ListOutItem::Frame(ListFrame::Dir(DirListing {
-                        dir: job.dir_id,
+                        dir: child_fid,
                         first: state.alloc_ids(0),
                         entries: Vec::new(),
                         last: true,
                     })));
-                    continue;
                 }
-            };
-            if let Err(e) = ctx.fs.read_dir(dir_fd.as_fd(), &mut raw_buf) {
-                state.io_errors.fetch_add(1, Ordering::Relaxed);
-                ctx.stats.scan_io_errors.fetch_add(1, Ordering::Relaxed);
-                let _ = metered_tx.send(ListOutItem::Frame(ListFrame::SourceError {
-                    dir: job.dir_id,
-                    name: Vec::new(),
-                    message: e.to_string(),
-                }));
-                let _ = metered_tx.send(ListOutItem::Frame(ListFrame::Dir(DirListing {
-                    dir: job.dir_id,
-                    first: state.alloc_ids(0),
-                    entries: Vec::new(),
-                    last: true,
-                })));
-                continue;
-            }
-            raw_buf.sort_by(|a, b| a.name.cmp(&b.name));
 
-            let mut entries = Vec::with_capacity(raw_buf.len());
-            let mut raw_kept: Vec<RawEntry> = Vec::with_capacity(raw_buf.len());
-
-            for raw in raw_buf.drain(..) {
-                if is_reserved_name(&raw.name) {
-                    continue;
+                // Enqueue children ONLY AFTER parent DirListing has been sent!
+                for child in next_children {
+                    queue.push_back(child);
                 }
-                let mut rel = Vec::with_capacity(job.rel_prefix.len() + 1 + raw.name.len());
-                if !job.rel_prefix.is_empty() {
-                    rel.extend_from_slice(&job.rel_prefix);
-                    rel.push(b'/');
-                }
-                rel.extend_from_slice(&raw.name);
-                let is_dir = raw.kind == EntryKind::Dir;
-                if !filters.is_included(&rel, is_dir) {
-                    ctx.stats.scan_excluded.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-                if raw.kind == EntryKind::Symlink && !ctx.options.preserve.links {
-                    continue;
-                }
-                raw_kept.push(raw);
-            }
-
-            let first_id = state.alloc_ids(raw_kept.len());
-            let mut next_children: Vec<WalkJob> = Vec::new();
-            let mut empty_child_dirs: Vec<FileId> = Vec::new();
-
-            for (i, raw) in raw_kept.into_iter().enumerate() {
-                let fid = FileId(first_id.0 + i as u64);
-                let extra = build_entry_extra(
-                    &ctx,
-                    dir_fd.as_fd(),
-                    &raw.name,
-                    raw.kind,
-                    raw.dev,
-                    raw.ino,
-                    raw.nlink,
-                    Some(fid),
-                    &state,
-                );
-                let entry = Entry {
-                    name: raw.name.clone(),
-                    kind: raw.kind,
-                    size: if raw.kind == EntryKind::File {
-                        raw.size
-                    } else {
-                        0
-                    },
-                    mtime: raw.mtime,
-                    mode: raw.mode,
-                    uid: raw.uid,
-                    gid: raw.gid,
-                    extra,
-                };
-                count_scanned(&ctx, &entry);
-                scan_meter.inc_items(1);
-
-                if raw.kind == EntryKind::Dir {
-                    file_table.register_dir(fid, Some(job.dir_id), raw.name.clone());
-                    let same_fs = !ctx.options.one_file_system || raw.dev == job.root_dev;
-                    if same_fs {
-                        let mut child_comps = job.components.clone();
-                        child_comps.push(raw.name.clone());
-                        let mut child_rel =
-                            Vec::with_capacity(job.rel_prefix.len() + 1 + raw.name.len());
-                        if !job.rel_prefix.is_empty() {
-                            child_rel.extend_from_slice(&job.rel_prefix);
-                            child_rel.push(b'/');
-                        }
-                        child_rel.extend_from_slice(&raw.name);
-                        next_children.push(WalkJob {
-                            dir_id: fid,
-                            source_root: job.source_root,
-                            components: child_comps,
-                            rel_prefix: child_rel,
-                            depth: job.depth + 1,
-                            root_dev: job.root_dev,
-                        });
-                    } else {
-                        // Different filesystem under -x: emit empty listing AFTER parent listing
-                        empty_child_dirs.push(fid);
-                    }
-                }
-                entries.push(entry);
-            }
-            drop(dir_fd);
-
-            file_table.register_listing(first_id, job.dir_id, job.source_root, &entries);
-
-            // Emit DirListing in chunks of <= MAX_ENTRIES_PER_LISTING
-            if entries.is_empty() {
-                metered_tx
-                    .send(ListOutItem::Frame(ListFrame::Dir(DirListing {
-                        dir: job.dir_id,
-                        first: first_id,
-                        entries: Vec::new(),
-                        last: true,
-                    })))
-                    .map_err(|_| EngineError::Canceled)?;
-            } else {
-                let mut offset = 0usize;
-                while offset < entries.len() {
-                    let end = (offset + MAX_ENTRIES_PER_LISTING).min(entries.len());
-                    let is_last = end == entries.len();
-                    let slice = entries[offset..end].to_vec();
-                    emit_id_map_if_needed(&ctx, &id_cache, &state, &metered_tx, &slice)?;
-                    metered_tx
-                        .send(ListOutItem::Frame(ListFrame::Dir(DirListing {
-                            dir: job.dir_id,
-                            first: FileId(first_id.0 + offset as u64),
-                            entries: slice,
-                            last: is_last,
-                        })))
-                        .map_err(|_| EngineError::Canceled)?;
-                    offset = end;
-                }
-            }
-
-            // Emit empty listings for -x cross-filesystem child dirs AFTER parent listing.
-            for child_fid in empty_child_dirs {
-                let _ = metered_tx.send(ListOutItem::Frame(ListFrame::Dir(DirListing {
-                    dir: child_fid,
-                    first: state.alloc_ids(0),
-                    entries: Vec::new(),
-                    last: true,
-                })));
-            }
-
-            // Enqueue children ONLY AFTER parent DirListing has been sent!
-            for child in next_children {
-                queue.push_back(child);
             }
         }
     }

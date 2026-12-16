@@ -83,6 +83,7 @@ Goal: push `~/photos` from a laptop to `/srv/backup/photos` on a server called
 sudo useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin srsync
 sudo install -d -o root -g srsync -m 0750 /etc/srsync
 sudo install -d -o srsync -g srsync -m 0750 /srv/backup
+sudo install -d -o srsync -g srsync -m 0700 /var/cache/srsync/backup
 sudo srsync keygen -o /etc/srsync/host.key --name nas.example.net
 sudo chown srsync:srsync /etc/srsync/host.key /etc/srsync/host.pub
 #    → prints:  srsync-ml-dsa-65 SHA256:X32wA+Moha9Yj+/R6xv+CGZEhaB2kj6bOOh8JXhfNv4 nas.example.net
@@ -93,12 +94,14 @@ sudo tee /etc/srsync/srsyncd.toml >/dev/null <<'EOF'
 listen = "[::]:8730"
 host_key = "/etc/srsync/host.key"
 authorized_keys = "/etc/srsync/authorized_keys"
+stream_window = "16M"
 
 [[module]]
 name = "backup"
 path = "/srv/backup"
 read_only = false
 allow_delete = false
+signature_cache = "/var/cache/srsync/backup"
 allow = ["*"]
 EOF
 sudo chmod 0640 /etc/srsync/srsyncd.toml
@@ -341,8 +344,8 @@ srsync --host-fingerprint 'SHA256:X32wA+Moha9Yj+/R6xv+CGZEhaB2kj6bOOh8JXhfNv4' s
 ```
 
 In scripts and cron jobs there is nobody to answer the question, so an unknown server is an
-error (exit code 5) that prints the exact `srsync key trust …` command to run. `--accept-new-host`
-accepts unknown servers without asking; use it only on networks you trust.
+error (exit code 5) that prints the exact `srsync key trust …` command to run. Trust a server
+explicitly with `srsync key trust` before running unattended jobs.
 
 **If a server's key changes** you get
 
@@ -509,11 +512,12 @@ preserved.
 | `--compress-level N` | 3 | zstd level, 1 (fastest) to 19 |
 | `--skip-compress LIST` | built-in list | Additional comma-separated suffixes that should not be compressed |
 | `-W, --whole-file` | off (on for local copies) | Always send whole files; do not look for unchanged parts |
-| `--no-whole-file` | | Use the delta algorithm even for local copies |
+| `--no-whole-file` | | Use the delta algorithm; disables the local whole-file copy shortcut |
 | `-j, --jobs N` | 8 | Number of files (or batches of small files) in flight at once, 1–64 |
 | `--io-threads N` | min(2 × CPUs, 16) | Threads that scan and compare directories |
 | `--bwlimit RATE` | unlimited | Maximum transfer rate in bytes per second; `K`, `M`, `G` suffixes |
 | `--partial` / `--no-partial` | on | Keep interrupted files (as `.NAME.srsync-partial`) to resume later |
+| `--signature-cache PATH` | off | Cache receiver-side delta signatures; use a private, persistent directory |
 | `--fsync` | off | Force every file and directory to stable storage before reporting success |
 | `--mkpath` | off | Create all missing parent directories of the destination |
 | `--safe-links` | off | Skip received symlinks whose targets are absolute or escape the receiving root |
@@ -542,11 +546,11 @@ deletions, even if a client asks for `--delete`.
 | `--known-hosts FILE` | `~/.config/srsync/known_hosts` | Trust store to use |
 | `--host-fingerprint FPR` | — | Accept exactly this server key and no other |
 | `--require-pq-host` | off | Refuse an Ed25519 server identity; require ML-DSA-65 |
-| `--accept-new-host` | off | Trust a server seen for the first time without asking |
 | `--connect-timeout SECS` | 10 | Give up connecting after this long (per address) |
 | `--timeout SECS` | 30 | Give up when the connection has been silent this long |
 | `--retries N` | 0 | Start over after a connection failure, up to `N` times |
 | `--congestion cubic\|bbr` | cubic | Congestion control algorithm; try `bbr` on lossy long-distance links |
+| `--stream-window SIZE` | adaptive (16 MiB minimum) | QUIC per-stream receive window, 8–256 MiB; larger values help a single large file on high-RTT links |
 | `-4`, `-6` | — | Use only IPv4 / only IPv6 |
 
 **Reporting** — see [section 7](#7-progress-verbose-output-and-statistics)
@@ -726,6 +730,7 @@ Network (QUIC)
   datagrams      tx 1,698,220 in 121,301 syscalls (14.0 per call) · rx 402,118 in 55,846 syscalls
   flow control   0 blocked frames
   streams        6,354 opened · 8 concurrent (limit 64)
+  UDP buffers    rx 8 MiB / 8 MiB requested · tx 8 MiB / 8 MiB requested · kernel drops 0
 
 Pipeline                      busy    wait-in  wait-out   items
   scan (local)                 71%       0%       29%    1,292,443
@@ -761,6 +766,11 @@ How to read it:
 `--stats=json` prints the same data as JSON; `--stats-file run.json` writes the JSON to a file
 whatever else is displayed — handy for dashboards and for comparing runs. When a run is
 interrupted or fails, the report is still printed with what was collected.
+When a local regular file is installed through the fast path, the `Files` section also reports
+`Local fast copies`; the JSON includes `local_copy_files`. The UDP buffer line reports the actual
+kernel grant, and Linux includes the socket's `/proc/net/udp` drop count where available.
+Configured signature caches report `Signature cache hits` in text and `signature_cache_hits` in
+JSON. Cache population reads are included in receiver disk and hash statistics.
 
 ---
 
@@ -780,6 +790,7 @@ host_key = "/etc/srsync/host.key"
 authorized_keys = "/etc/srsync/authorized_keys"
 min_identity = "ml-dsa-65"             # default; use "any" only if Ed25519 client keys are needed
 congestion = "cubic"                    # cubic | bbr
+stream_window = "16M"                   # per-stream QUIC window; 8M..256M
 log_level = "info"                     # error | warn | info | debug | trace
 log_format = "text"                    # text | json
 
@@ -807,6 +818,7 @@ symlinks = "safe"                      # keep | safe | refuse; safe is the writa
 append_only = false                    # true refuses overwrites and deletions
 max_file_size = "1T"                   # optional receiver-side size cap
 max_partial_age = "720h"               # optional age limit for resumable partials
+signature_cache = "/var/cache/srsync/backup" # optional receiver-side delta-signature cache
 allow = ["alice@laptop", "ci-runner"]  # key names from authorized_keys; ["*"] means all keys
 
 [[module]]
@@ -885,6 +897,7 @@ user.
 sudo useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin srsync
 sudo install -d -o root   -g srsync -m 0750 /etc/srsync
 sudo install -d -o srsync -g srsync -m 0750 /srv/backup
+sudo install -d -o srsync -g srsync -m 0700 /var/cache/srsync/backup
 
 # 2. Server key (section 5.2), empty client list, configuration (section 8.1)
 #    Skip keygen if you already created the key in the quick start; it refuses to overwrite.
@@ -896,7 +909,9 @@ sudo -u srsync srsync serve --config /etc/srsync/srsyncd.toml --check
 
 # 3. Unit file
 sudo install -m 0644 contrib/systemd/srsync.service /etc/systemd/system/srsync.service
-sudoedit /etc/systemd/system/srsync.service      # one ReadWritePaths= line per writable module
+sudo install -m 0644 contrib/sysctl.d/90-srsync.conf /etc/sysctl.d/90-srsync.conf
+sudo sysctl --system
+sudoedit /etc/systemd/system/srsync.service      # ReadWritePaths for writable modules and signature caches
 sudo systemctl daemon-reload
 sudo systemctl enable --now srsync
 
@@ -950,7 +965,7 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
 # One line per writable module path:
-ReadWritePaths=/srv/backup
+ReadWritePaths=/srv/backup /var/cache/srsync/backup
 
 [Install]
 WantedBy=multi-user.target
@@ -959,7 +974,8 @@ WantedBy=multi-user.target
 Notes:
 
 * `ProtectSystem=strict` makes the whole file system read-only for the service except the
-  `ReadWritePaths`. A module that is missing there fails with "Read-only file system".
+  `ReadWritePaths`. Writable modules and configured `signature_cache` directories must be listed
+  there or cache writes and transfers fail with "Read-only file system".
 * `ProtectHome=yes` hides `/home`, `/root` and `/run/user`. To export a directory below `/home`,
   change it to `ProtectHome=no` (or `read-only` for download-only modules).
 * The supplied unit runs as the dedicated account and drops all capabilities. Do not remove
@@ -1057,8 +1073,10 @@ quickly whether the server is reachable.
 
 ### 8.5 Kernel tuning
 
-QUIC runs over UDP and benefits from large socket buffers. `srsync` asks for 8 MiB and warns
-(`UDP receive buffer is small`) when the kernel grants much less.
+QUIC runs over UDP and benefits from large socket buffers. `srsync` asks for 8 MiB in each
+direction and emits a one-time warning when either granted buffer is below half that request.
+The final statistics show requested and granted sizes; Linux also reports the socket's kernel
+drop count when `/proc/net/udp` is readable.
 
 ```sh
 # Linux
@@ -1146,6 +1164,8 @@ jobs = 8
 progress = "auto"
 compress = false
 congestion = "cubic"
+# stream_window = "16M"                # optional; omit for adaptive host samples
+signature_cache = "~/.cache/srsync"    # optional, receiver-side; private directory
 require_pq_host = true
 
 [host.nas]                              # lets you write:  srsync src/ nas:backup/
@@ -1154,7 +1174,15 @@ port = 8730
 identity = "~/.config/srsync/identity.key"
 fingerprint = "SHA256:X32wA+Moha9Yj+/R6xv+CGZEhaB2kj6bOOh8JXhfNv4"   # pin: only this server key is accepted
 compress = true
+stream_window = "64M"                   # optional per-host override for high-RTT links
 ```
+
+`stream_window` accepts 8–256 MiB. Without an explicit value, the client stores the last observed
+RTT and transfer rate for that host and chooses a bounded bandwidth-delay-product window on the
+next run; `--bwlimit` is used as the rate estimate when set. The UDP buffer sample is not reused as
+a permission or trust decision. `signature_cache` is optional and may be configured globally or
+per host; the daemon has a separate per-module path. Cache files are private, bounded, and treated
+as untrusted data; any miss or invalid entry falls back to rebuilding the signature from the basis.
 
 | Environment variable | Meaning |
 |---|---|
@@ -1236,7 +1264,7 @@ Where rsync has a code with the same meaning, the number is the same.
 | `name collision` errors when copying to a Mac | The source has names that differ only in case (`Makefile`, `makefile`) or Unicode form; a default macOS volume cannot hold both. Rename one, or use a case-sensitive APFS volume |
 | `name not representable` on macOS | The source file name is not valid UTF-8; macOS file systems reject it |
 | Exit code 23 | Some entries failed; the errors are listed at the end and with `-v`. The rest was synchronized; fix the cause and run again |
-| `UDP receive buffer is small` | Performance hint: see [8.5](#85-kernel-tuning) |
+| `UDP socket buffers are smaller than requested` | Performance hint: inspect the granted sizes in `--stats` and see [8.5](#85-kernel-tuning) |
 | It is slower than expected | Run with `--stats` and read the **Bottleneck** line: it says whether the network, a disk or a CPU is the limit and which option to try (`-z`, `--jobs`, `--io-threads`, `--congestion bbr`, `--whole-file`) |
 | A run failed and you want to know why | Re-run with `-vv`, or send the flight-recorder file whose path was printed, together with the matching `session=` lines from the server log |
 

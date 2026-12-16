@@ -1,14 +1,18 @@
-use std::io::{self, IsTerminal, Write};
+use std::fs::OpenOptions;
+use std::io::{self, IsTerminal, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
+use std::{collections::hash_map::DefaultHasher, hash::Hash, hash::Hasher};
 
 use srsync_engine::{
-    CancellationToken, DestSpec, EngineTuning, EventSink, ReceivePolicy, SessionCtx, SourceSpec,
-    StatsCollector, SymlinkPolicy, run_local_sync_with_policy, run_receiver, run_sender,
+    CancellationToken, DestSpec, EngineTuning, EventSink, ReceivePolicy, SessionCtx, SigCache,
+    SourceSpec, StatsCollector, SymlinkPolicy, run_local_sync_with_policy_and_cache, run_receiver,
+    run_sender,
 };
 use srsync_fs::{SafeRoot, escape_display, platform};
 use srsync_net::{
@@ -46,6 +50,7 @@ struct ResolvedNetParams {
     port: u16,
     family: AddressFamily,
     congestion: Congestion,
+    stream_window: u32,
     connect_timeout: Duration,
     io_timeout: Duration,
     retries: u32,
@@ -116,6 +121,14 @@ fn resolve_net_params(
         None => Congestion::Cubic,
     };
 
+    let window_str = h
+        .and_then(|overrides| overrides.stream_window.clone())
+        .or_else(|| cfg.defaults.stream_window.clone());
+    let stream_window = match window_str {
+        Some(raw) => parse_stream_window(&raw)?,
+        None => 16 << 20,
+    };
+
     let ct_str = cli_connect_timeout
         .cloned()
         .or_else(|| h.and_then(|o| o.connect_timeout.clone()))
@@ -145,12 +158,144 @@ fn resolve_net_params(
         port,
         family,
         congestion,
+        stream_window,
         connect_timeout,
         io_timeout,
         retries,
         host_fingerprint: cli_host_fp.cloned(),
         require_pq_host: cli_require_pq_host || cfg.defaults.require_pq_host.unwrap_or(false),
     })
+}
+
+fn parse_stream_window(raw: &str) -> Result<u32, CliError> {
+    let window = parse_size(raw)?;
+    if !(8 << 20..=256 << 20).contains(&window) {
+        return Err(CliError::usage(
+            "stream window must be between 8 MiB and 256 MiB",
+        ));
+    }
+    u32::try_from(window).map_err(|_| CliError::usage("stream window exceeds the supported range"))
+}
+
+static WINDOW_CACHE_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+fn host_window_cache_path(host: &str, port: u16) -> PathBuf {
+    let mut hasher = DefaultHasher::new();
+    (host, port).hash(&mut hasher);
+    crate::config::config_dir()
+        .join("cache")
+        .join("windows")
+        .join(format!("{:016x}.dat", hasher.finish()))
+}
+
+fn read_host_window_sample(host: &str, port: u16) -> Option<(u64, u64)> {
+    let path = host_window_cache_path(host, port);
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() || file.metadata().ok()?.len() > 128 {
+        return None;
+    }
+    let mut contents = String::new();
+    file.take(128).read_to_string(&mut contents).ok()?;
+    let mut fields = contents.split_whitespace();
+    Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
+}
+
+fn adaptive_stream_window(host: &str, port: u16, rate_limit: Option<u64>) -> u32 {
+    let Some((rtt_us, cached_rate)) = read_host_window_sample(host, port) else {
+        return (16 << 20) as u32;
+    };
+    let rate = rate_limit.unwrap_or(cached_rate);
+    stream_window_for_bdp(rtt_us, rate)
+}
+
+fn stream_window_for_bdp(rtt_us: u64, rate_bps: u64) -> u32 {
+    const MIN_WINDOW: u64 = 16 << 20;
+    const MAX_WINDOW: u64 = 256 << 20;
+    let window = rate_bps.saturating_mul(2).saturating_mul(rtt_us) / 1_000_000;
+    window.clamp(MIN_WINDOW, MAX_WINDOW) as u32
+}
+
+fn store_host_window_sample(host: &str, port: u16, rtt_us: u64, rate_bps: u64) {
+    let path = host_window_cache_path(host, port);
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if std::fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let temp_path = parent.join(format!(
+        ".window-{}-{}",
+        std::process::id(),
+        WINDOW_CACHE_TEMP_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&temp_path)
+    {
+        Ok(file) => file,
+        Err(_) => return,
+    };
+    let result = writeln!(file, "{rtt_us} {rate_bps}")
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::rename(&temp_path, &path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(temp_path);
+    }
+}
+
+fn record_host_window_sample(
+    host: &str,
+    params: &ResolvedNetParams,
+    net: Option<&NetStats>,
+    run_started: Instant,
+    rate_limit: Option<u64>,
+) {
+    let Some(net) = net else {
+        return;
+    };
+    let measured_rate = net
+        .udp_tx_bytes
+        .saturating_add(net.udp_rx_bytes)
+        .saturating_mul(1_000_000)
+        / (run_started.elapsed().as_micros().max(1) as u64);
+    store_host_window_sample(
+        host,
+        params.port,
+        net.rtt_us.max(net.min_rtt_us),
+        rate_limit.unwrap_or(measured_rate),
+    );
+}
+
+fn resolve_sig_cache(
+    args: &SyncArgs,
+    cfg: &ClientConfigFile,
+    host: Option<&str>,
+) -> Result<Option<Arc<SigCache>>, CliError> {
+    let path = args
+        .signature_cache
+        .clone()
+        .or_else(|| {
+            host.and_then(|name| cfg.host_overrides(name))
+                .and_then(|overrides| overrides.signature_cache.clone())
+        })
+        .or_else(|| cfg.defaults.signature_cache.clone());
+    path.map(|path| {
+        let path = expand_tilde(&path);
+        SigCache::new(&path).map(Arc::new).map_err(|error| {
+            CliError::usage(format!(
+                "cannot initialize signature cache {}: {error}",
+                path.display()
+            ))
+        })
+    })
+    .transpose()
 }
 
 fn build_session_options(
@@ -444,6 +589,7 @@ async fn connect_authenticated(
 
     let tuning = TransportTuning {
         congestion: params.congestion,
+        stream_window: params.stream_window,
         idle_timeout: params.io_timeout,
         ..TransportTuning::default()
     };
@@ -645,10 +791,20 @@ pub async fn run_sync(
         },
         ..ReceivePolicy::default()
     });
-
+    let wants_sig_cache = !matches!(&plan, SyncPlan::Push { .. });
+    let sig_cache = if wants_sig_cache {
+        match resolve_sig_cache(&args, &client_cfg, host_opt) {
+            Ok(cache) => cache,
+            Err(error) => return Err((error, recorder)),
+        }
+    } else {
+        None
+    };
     let t0 = Instant::now();
     let (event_sink, mut event_rx) = EventSink::new(event_level);
     let counters = event_sink.counters.clone();
+    let local_copy_counter = counters.clone();
+    let signature_cache_hit_counter = counters.clone();
 
     // Background reporter task consuming events and updating progress bar.
     let prog_task_p = progress.clone();
@@ -696,6 +852,7 @@ pub async fn run_sync(
                 dest,
                 options.clone(),
                 receive_policy,
+                sig_cache,
                 event_sink,
                 cancel,
             )
@@ -719,6 +876,7 @@ pub async fn run_sync(
                 event_sink,
                 cancel,
                 &progress,
+                sig_cache,
                 RemoteOp::Push {
                     sources,
                     module,
@@ -745,6 +903,7 @@ pub async fn run_sync(
                 event_sink,
                 cancel,
                 &progress,
+                sig_cache,
                 RemoteOp::Pull {
                     module,
                     sources,
@@ -764,6 +923,10 @@ pub async fn run_sync(
     };
 
     let total_us = t0.elapsed().as_micros() as u64;
+    let local_copy_files = local_copy_counter.local_copy_files.load(Ordering::Relaxed);
+    let signature_cache_hits = signature_cache_hit_counter
+        .signature_cache_hits
+        .load(Ordering::Relaxed);
     let show_stats = args.stats || client_cfg.defaults.stats.unwrap_or(false);
 
     if let Some(ref stats_file) = args.stats_file
@@ -773,6 +936,8 @@ pub async fn run_sync(
             client_net.as_ref(),
             total_us,
             options.jobs,
+            local_copy_files,
+            signature_cache_hits,
         )
     {
         let _ = std::fs::write(stats_file, json);
@@ -788,6 +953,8 @@ pub async fn run_sync(
                     total_us,
                     options.jobs,
                     options.dry_run,
+                    local_copy_files,
+                    signature_cache_hits,
                 );
                 eprint!("{txt}");
             }
@@ -798,6 +965,8 @@ pub async fn run_sync(
                     client_net.as_ref(),
                     total_us,
                     options.jobs,
+                    local_copy_files,
+                    signature_cache_hits,
                 ) {
                     println!("{json}");
                 }
@@ -825,6 +994,7 @@ async fn run_local_plan(
     dest: (PathBuf, bool),
     options: Arc<SessionOptions>,
     receive_policy: Arc<ReceivePolicy>,
+    sig_cache: Option<Arc<SigCache>>,
     event_sink: EventSink,
     cancel: CancellationToken,
 ) -> Result<SyncRunOutput, CliError> {
@@ -833,7 +1003,7 @@ async fn run_local_plan(
         src_specs.push(resolve_local_source_spec(&p, ts)?);
     }
     let dst_spec = resolve_local_dest_spec(&dest.0, dest.1, options.mkpath, options.dry_run)?;
-    let (s, r) = run_local_sync_with_policy(
+    let (s, r) = run_local_sync_with_policy_and_cache(
         src_specs,
         dst_spec,
         options,
@@ -842,6 +1012,7 @@ async fn run_local_plan(
         cancel,
         EngineTuning::default(),
         receive_policy,
+        sig_cache,
     )
     .await
     .map_err(|e| map_engine_error(e, None))?;
@@ -874,9 +1045,10 @@ async fn run_remote_with_retries(
     event_sink: EventSink,
     cancel: CancellationToken,
     progress: &Arc<Mutex<ProgressReporter>>,
+    sig_cache: Option<Arc<SigCache>>,
     op: RemoteOp,
 ) -> Result<SyncRunOutput, CliError> {
-    let params = resolve_net_params(
+    let mut params = resolve_net_params(
         client_cfg,
         host,
         operand_port,
@@ -892,6 +1064,29 @@ async fn run_remote_with_retries(
         args.retries,
         args.require_pq_host,
     )?;
+    let host_window_override = client_cfg
+        .host_overrides(host)
+        .and_then(|overrides| overrides.stream_window.as_ref());
+    if args.stream_window.is_none()
+        && host_window_override.is_none()
+        && client_cfg.defaults.stream_window.is_none()
+    {
+        let rate_limit = args
+            .bwlimit
+            .as_ref()
+            .or_else(|| {
+                client_cfg
+                    .host_overrides(host)
+                    .and_then(|overrides| overrides.bwlimit.as_ref())
+            })
+            .or(client_cfg.defaults.bwlimit.as_ref())
+            .map(|rate| parse_size(rate))
+            .transpose()?;
+        params.stream_window = adaptive_stream_window(host, params.port, rate_limit);
+    }
+    if let Some(window) = args.stream_window.as_deref() {
+        params.stream_window = parse_stream_window(window)?;
+    }
 
     let identity =
         Identity::load_file(&params.identity_path).map_err(|e| map_net_error(e, None))?;
@@ -915,6 +1110,7 @@ async fn run_remote_with_retries(
             &cancel,
             progress,
             &receive_policy,
+            sig_cache.clone(),
             &op,
         )
         .await;
@@ -954,8 +1150,10 @@ async fn run_remote_once(
     cancel: &CancellationToken,
     progress: &Arc<Mutex<ProgressReporter>>,
     receive_policy: &Arc<ReceivePolicy>,
+    sig_cache: Option<Arc<SigCache>>,
     op: &RemoteOp,
 ) -> Result<SyncRunOutput, CliError> {
+    let run_started = Instant::now();
     let (peer, link) = tokio::select! {
         biased;
         _ = cancel.cancelled() => {
@@ -1046,6 +1244,7 @@ async fn run_remote_once(
         eff_opts.bwlimit = Some(eff_opts.bwlimit.map(|c| c.min(bw)).unwrap_or(bw));
     }
     let eff_opts = Arc::new(eff_opts);
+    let rate_limit = eff_opts.bwlimit;
 
     match op {
         RemoteOp::Push { sources, .. } => {
@@ -1071,6 +1270,8 @@ async fn run_remote_once(
                 link: link.clone(),
                 options: eff_opts,
                 receive_policy: Arc::new(ReceivePolicy::default()),
+                sig_cache: None,
+                local: None,
                 caps: ack.caps,
                 fs: platform(),
                 events: event_sink.clone(),
@@ -1154,6 +1355,8 @@ async fn run_remote_once(
             let _ = ctrl_w.shutdown().await;
             let _ = tokio::time::timeout(Duration::from_secs(2), ev_task).await;
             let net = link.net_stats();
+            let _ = srsync_net::snapshot_udp_kernel_drops();
+            record_host_window_sample(host, params, net.as_ref(), run_started, rate_limit);
             link.close(0, "done");
             let max_del = recv_stats.max_delete_exceeded;
             let vanished = recv_stats.vanished;
@@ -1213,6 +1416,8 @@ async fn run_remote_once(
                 link: demux_link,
                 options: eff_opts,
                 receive_policy: receive_policy.clone(),
+                sig_cache: sig_cache.clone(),
+                local: None,
                 caps: ack.caps,
                 fs: platform(),
                 events: event_sink.clone(),
@@ -1267,6 +1472,8 @@ async fn run_remote_once(
 
             demux_task.abort();
             let net = link.net_stats();
+            let _ = srsync_net::snapshot_udp_kernel_drops();
+            record_host_window_sample(host, params, net.as_ref(), run_started, rate_limit);
             link.close(0, "done");
             Ok((send_stats, recv_stats, net, max_del, vanished))
         }
@@ -1556,8 +1763,8 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::{
-        build_session_options, resolve_local_dest_spec, resolve_local_source_spec,
-        resolve_net_params,
+        build_session_options, parse_stream_window, resolve_local_dest_spec,
+        resolve_local_source_spec, resolve_net_params, stream_window_for_bdp,
     };
     use crate::cli::Cli;
     use crate::config::{ClientConfigFile, ClientDefaults, HostOverrides};
@@ -1578,6 +1785,7 @@ mod tests {
             identity: Some(PathBuf::from("host.key")),
             port: Some(8100),
             congestion: Some("bbr".into()),
+            stream_window: Some("64M".into()),
             connect_timeout: Some("4s".into()),
             io_timeout: Some("8s".into()),
             retries: Some(5),
@@ -1626,6 +1834,7 @@ mod tests {
         assert_eq!(params.port, 8300);
         assert!(matches!(params.family, AddressFamily::V4Only));
         assert!(matches!(params.congestion, Congestion::Cubic));
+        assert_eq!(params.stream_window, 64 << 20);
         assert_eq!(params.connect_timeout, Duration::from_secs(7));
         assert_eq!(params.io_timeout, Duration::from_secs(9));
         assert_eq!(params.retries, 6);
@@ -1658,6 +1867,15 @@ mod tests {
         assert_eq!(ipv6_params.io_timeout, Duration::from_secs(8));
         assert_eq!(ipv6_params.retries, 5);
         assert!(ipv6_params.require_pq_host);
+    }
+
+    #[test]
+    fn stream_window_parsing_and_adaptive_bdp_are_bounded() {
+        assert_eq!(parse_stream_window("32M").unwrap(), 32 << 20);
+        assert!(parse_stream_window("4M").is_err());
+        assert_eq!(stream_window_for_bdp(100_000, 100 << 20), 20 << 20);
+        assert_eq!(stream_window_for_bdp(1, 1), 16 << 20);
+        assert_eq!(stream_window_for_bdp(1_000_000, 1 << 30), 256 << 20);
     }
 
     #[test]

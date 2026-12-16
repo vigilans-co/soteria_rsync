@@ -1,13 +1,19 @@
+#[cfg(target_os = "macos")]
+use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
+use rayon::prelude::*;
 use rustix::fs::AtFlags;
 #[cfg(target_os = "linux")]
 use rustix::fs::{Mode, OFlags, RawMode};
 use srsync_proto::{EntryKind, Timestamp};
 
+use crate::error::FsError;
 use crate::safe_root::{fstat, futimens, lstat_at, open_file_temp, stat_to_raw, unlink_at};
+
+static READ_DIR_POOL: OnceLock<Mutex<Option<rayon::ThreadPool>>> = OnceLock::new();
 
 #[derive(Debug, Clone)]
 pub struct RawEntry {
@@ -47,6 +53,15 @@ impl Default for FsCaps {
 pub trait PlatformFs: Send + Sync + 'static {
     /// One pass over a directory: names plus `lstat` data, "." and ".." removed, unsorted.
     fn read_dir(&self, dir: BorrowedFd<'_>, out: &mut Vec<RawEntry>) -> io::Result<()>;
+    /// Reads a directory and parallelizes per-entry metadata lookup when supported.
+    fn read_dir_parallel(
+        &self,
+        dir: BorrowedFd<'_>,
+        out: &mut Vec<RawEntry>,
+        _threads: usize,
+    ) -> io::Result<()> {
+        self.read_dir(dir, out)
+    }
     /// Empirical probe of the filesystem holding `dir` (creates and removes probe files).
     fn probe(&self, dir: BorrowedFd<'_>) -> io::Result<FsCaps>;
     /// Copy `len` bytes between files, in the kernel where possible. Returns bytes copied.
@@ -123,6 +138,109 @@ fn read_dir_common(dir: BorrowedFd<'_>, out: &mut Vec<RawEntry>) -> io::Result<(
     Ok(())
 }
 
+fn read_dir_parallel_common(
+    dir: BorrowedFd<'_>,
+    out: &mut Vec<RawEntry>,
+    threads: usize,
+) -> io::Result<()> {
+    if threads < 2 {
+        return read_dir_common(dir, out);
+    }
+    out.clear();
+    let cloned = dir.try_clone_to_owned()?;
+    let reader = rustix::fs::Dir::read_from(cloned)?;
+    let mut names = Vec::new();
+    for entry in reader {
+        let entry = entry?;
+        let name = entry.file_name().to_bytes();
+        if name != b"." && name != b".." {
+            names.push(name.to_vec());
+        }
+    }
+    if names.len() < 2 {
+        for name in names {
+            match rustix::fs::statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => {
+                    let raw = stat_to_raw(&stat);
+                    out.push(RawEntry {
+                        name,
+                        kind: raw.kind,
+                        size: raw.size,
+                        mtime: raw.mtime,
+                        mode: raw.mode,
+                        uid: raw.uid,
+                        gid: raw.gid,
+                        dev: raw.dev,
+                        ino: raw.ino,
+                        nlink: raw.nlink,
+                    });
+                }
+                Err(rustix::io::Errno::NOENT) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        return Ok(());
+    }
+    let worker_count = threads.min(names.len());
+    let chunk_size = names.len().div_ceil(worker_count);
+    let worker_dirs = (0..worker_count)
+        .map(|_| dir.try_clone_to_owned())
+        .collect::<io::Result<Vec<_>>>()?;
+    let pool_lock = READ_DIR_POOL.get_or_init(|| Mutex::new(None));
+    let mut pool_guard = pool_lock.lock().map_err(|_| FsError::PoolPoisoned)?;
+    if pool_guard.is_none() {
+        let pool_threads = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1)
+            .min(16);
+        *pool_guard = Some(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(pool_threads)
+                .build()
+                .map_err(|error| FsError::PoolUnavailable(error.to_string()))?,
+        );
+    }
+    let pool = pool_guard
+        .as_ref()
+        .ok_or_else(|| FsError::PoolUnavailable("not initialized".into()))?;
+    let chunks = pool.install(|| {
+        names
+            .par_chunks(chunk_size)
+            .enumerate()
+            .map(|(index, chunk)| -> io::Result<Vec<RawEntry>> {
+                let worker_dir = &worker_dirs[index];
+                let mut entries = Vec::with_capacity(chunk.len());
+                for name in chunk {
+                    match rustix::fs::statat(worker_dir.as_fd(), name, AtFlags::SYMLINK_NOFOLLOW) {
+                        Ok(stat) => {
+                            let raw = stat_to_raw(&stat);
+                            entries.push(RawEntry {
+                                name: name.clone(),
+                                kind: raw.kind,
+                                size: raw.size,
+                                mtime: raw.mtime,
+                                mode: raw.mode,
+                                uid: raw.uid,
+                                gid: raw.gid,
+                                dev: raw.dev,
+                                ino: raw.ino,
+                                nlink: raw.nlink,
+                            });
+                        }
+                        Err(rustix::io::Errno::NOENT) => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                Ok(entries)
+            })
+            .collect::<Vec<_>>()
+    });
+    for entries in chunks {
+        out.extend(entries?);
+    }
+    Ok(())
+}
+
 fn copy_range_pread_pwrite(
     src: BorrowedFd<'_>,
     mut src_off: u64,
@@ -132,7 +250,7 @@ fn copy_range_pread_pwrite(
 ) -> io::Result<u64> {
     let mut remaining = len;
     let mut copied = 0u64;
-    let mut buf = vec![0u8; (len.min(256 << 10) as usize).max(1)];
+    let mut buf = vec![0u8; (len.min(1 << 20) as usize).max(1)];
     while remaining > 0 {
         let want = (remaining as usize).min(buf.len());
         let n = rustix::io::pread(src, &mut buf[..want], src_off)?;
@@ -143,10 +261,7 @@ fn copy_range_pread_pwrite(
         while written < n {
             let w = rustix::io::pwrite(dst, &buf[written..n], dst_off + written as u64)?;
             if w == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "pwrite returned 0",
-                ));
+                return Err(FsError::WriteZero.into());
             }
             written += w;
         }
@@ -236,6 +351,15 @@ pub struct LinuxFs;
 impl PlatformFs for LinuxFs {
     fn read_dir(&self, dir: BorrowedFd<'_>, out: &mut Vec<RawEntry>) -> io::Result<()> {
         read_dir_common(dir, out)
+    }
+
+    fn read_dir_parallel(
+        &self,
+        dir: BorrowedFd<'_>,
+        out: &mut Vec<RawEntry>,
+        threads: usize,
+    ) -> io::Result<()> {
+        read_dir_parallel_common(dir, out, threads)
     }
 
     fn probe(&self, dir: BorrowedFd<'_>) -> io::Result<FsCaps> {
@@ -380,9 +504,28 @@ impl PlatformFs for LinuxFs {
 pub struct MacFs;
 
 #[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn fclonefileat(
+        src_fd: libc::c_int,
+        dst_dir_fd: libc::c_int,
+        dst_name: *const libc::c_char,
+        flags: u32,
+    ) -> libc::c_int;
+}
+
+#[cfg(target_os = "macos")]
 impl PlatformFs for MacFs {
     fn read_dir(&self, dir: BorrowedFd<'_>, out: &mut Vec<RawEntry>) -> io::Result<()> {
         read_dir_common(dir, out)
+    }
+
+    fn read_dir_parallel(
+        &self,
+        dir: BorrowedFd<'_>,
+        out: &mut Vec<RawEntry>,
+        threads: usize,
+    ) -> io::Result<()> {
+        read_dir_parallel_common(dir, out, threads)
     }
 
     fn probe(&self, dir: BorrowedFd<'_>) -> io::Result<FsCaps> {
@@ -402,11 +545,24 @@ impl PlatformFs for MacFs {
 
     fn reflink(
         &self,
-        _src: BorrowedFd<'_>,
-        _dst_dir: BorrowedFd<'_>,
-        _dst_name: &[u8],
+        src: BorrowedFd<'_>,
+        dst_dir: BorrowedFd<'_>,
+        dst_name: &[u8],
     ) -> io::Result<bool> {
-        Ok(false)
+        let name = CString::new(dst_name).map_err(|_| FsError::NulByte("clone destination"))?;
+        // SAFETY: both descriptors are live for this call and `name` is a NUL-terminated
+        // destination component backed by owned memory.
+        let rc = unsafe { fclonefileat(src.as_raw_fd(), dst_dir.as_raw_fd(), name.as_ptr(), 0) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::ENOTSUP) | Some(libc::EXDEV) | Some(libc::EINVAL) | Some(libc::ENOSYS) => {
+                Ok(false)
+            }
+            _ => Err(error),
+        }
     }
 
     fn preallocate(&self, file: BorrowedFd<'_>, len: u64) -> io::Result<()> {
@@ -495,7 +651,7 @@ impl PlatformFs for MacFs {
         let fd = file.as_raw_fd();
         for (name, val) in xattrs {
             let cname = std::ffi::CString::new(name.as_slice())
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in xattr name"))?;
+                .map_err(|_| FsError::NulByte("xattr name"))?;
             // SAFETY: valid fd, C string, and byte slice.
             let rc = unsafe {
                 libc::fsetxattr(fd, cname.as_ptr(), val.as_ptr().cast(), val.len(), 0, 0)
@@ -515,6 +671,15 @@ pub struct PortableFs;
 impl PlatformFs for PortableFs {
     fn read_dir(&self, dir: BorrowedFd<'_>, out: &mut Vec<RawEntry>) -> io::Result<()> {
         read_dir_common(dir, out)
+    }
+
+    fn read_dir_parallel(
+        &self,
+        dir: BorrowedFd<'_>,
+        out: &mut Vec<RawEntry>,
+        threads: usize,
+    ) -> io::Result<()> {
+        read_dir_parallel_common(dir, out, threads)
     }
     fn probe(&self, dir: BorrowedFd<'_>) -> io::Result<FsCaps> {
         probe_common(self, dir)

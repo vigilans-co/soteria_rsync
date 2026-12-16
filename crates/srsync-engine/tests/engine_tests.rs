@@ -6,6 +6,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use srsync_engine::bridge::{
     ChannelReader, ChannelWriter, PUMP_QUEUE, PUMP_SLAB, RateLimiter, pump_in, pump_out,
@@ -77,6 +78,30 @@ async fn sync_dirs_with_policy(
     protect_root: bool,
     receive_policy: Arc<ReceivePolicy>,
 ) -> Result<(SideStats, SideStats), EngineError> {
+    sync_dirs_impl(
+        src,
+        src_trailing,
+        dst,
+        dst_trailing,
+        opts,
+        protect_root,
+        receive_policy,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_dirs_impl(
+    src: &Path,
+    src_trailing: bool,
+    dst: &Path,
+    dst_trailing: bool,
+    opts: SessionOptions,
+    protect_root: bool,
+    receive_policy: Arc<ReceivePolicy>,
+    local_copy_enabled: bool,
+) -> Result<(SideStats, SideStats), EngineError> {
     let (src_root, src_rel) = if src_trailing {
         (Arc::new(SafeRoot::open(src).unwrap()), Vec::new())
     } else {
@@ -118,7 +143,10 @@ async fn sync_dirs_with_policy(
         platform(),
         sink,
         CancellationToken::new(),
-        EngineTuning::default(),
+        EngineTuning {
+            local_copy_enabled,
+            ..EngineTuning::default()
+        },
         receive_policy,
     )
     .await;
@@ -146,7 +174,10 @@ async fn sync_to_dest_spec(
         platform(),
         sink,
         cancel,
-        EngineTuning::default(),
+        EngineTuning {
+            local_copy_enabled: false,
+            ..EngineTuning::default()
+        },
         Arc::new(receive_policy),
     )
     .await;
@@ -791,6 +822,156 @@ async fn scenario_basic_idempotent_trailing_slash_and_rename() {
     .unwrap();
     assert_eq!(se.scan.files, 0);
     assert_eq!(re.transfer.files, 0);
+}
+
+#[tokio::test]
+async fn local_copy_fast_path_installs_files_and_counts_copies()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    fs::create_dir_all(&src)?;
+    fs::create_dir_all(&dst)?;
+    let data = pseudo_bytes(2 << 20, 33);
+    fs::write(src.join("large.bin"), &data)?;
+
+    let (sink, mut events) = EventSink::new(EventLevel::Debug);
+    let counters = sink.counters.clone();
+    let drain = tokio::spawn(async move { while events.recv().await.is_some() {} });
+    let options = SessionOptions {
+        whole_file: true,
+        ..SessionOptions::default()
+    };
+    run_local_sync_with_policy(
+        vec![SourceSpec {
+            root: Arc::new(SafeRoot::open(&src)?),
+            path: Vec::new(),
+            trailing_slash: true,
+        }],
+        DestSpec {
+            root: Arc::new(SafeRoot::open(&dst)?),
+            path: Vec::new(),
+            trailing_slash: true,
+            protect_root: false,
+        },
+        Arc::new(options),
+        platform(),
+        sink,
+        CancellationToken::new(),
+        EngineTuning::default(),
+        Arc::new(ReceivePolicy::default()),
+    )
+    .await?;
+    drain.await?;
+
+    assert_eq!(fs::read(dst.join("large.bin"))?, data);
+    assert_eq!(counters.local_copy_files.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn streaming_scheduler_starts_before_a_wide_tree_finishes_scanning()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    fs::create_dir_all(&src)?;
+    fs::create_dir_all(&dst)?;
+    for index in 0..20_000 {
+        let directory = src.join(format!("dir-{index:04}"));
+        fs::create_dir(&directory)?;
+        fs::write(directory.join("file.bin"), [index as u8; 1024])?;
+    }
+    let (sink, _events) = EventSink::new(EventLevel::Errors);
+    let counters = sink.counters.clone();
+    let options = SessionOptions {
+        recursive: true,
+        ..SessionOptions::default()
+    };
+    run_local_sync_with_policy_and_cache(
+        vec![SourceSpec {
+            root: Arc::new(SafeRoot::open(&src)?),
+            path: Vec::new(),
+            trailing_slash: true,
+        }],
+        DestSpec {
+            root: Arc::new(SafeRoot::open(&dst)?),
+            path: Vec::new(),
+            trailing_slash: true,
+            protect_root: false,
+        },
+        Arc::new(options),
+        platform(),
+        sink,
+        CancellationToken::new(),
+        EngineTuning {
+            local_copy_enabled: false,
+            ..EngineTuning::default()
+        },
+        Arc::new(ReceivePolicy::default()),
+        None,
+    )
+    .await?;
+
+    assert!(counters.early_transfer_starts.load(Ordering::Relaxed) > 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn receiver_signature_cache_avoids_basis_signature_read()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    fs::create_dir_all(&src)?;
+    fs::create_dir_all(&dst)?;
+    let file_data = pseudo_bytes(2 << 20, 343);
+    fs::write(src.join("large.bin"), &file_data)?;
+    let cache = Arc::new(SigCache::new(tmp.path().join("sig-cache"))?);
+    let options = Arc::new(SessionOptions::default());
+    let receive_policy = Arc::new(ReceivePolicy::default());
+    let tuning = EngineTuning {
+        local_copy_enabled: false,
+        ..EngineTuning::default()
+    };
+
+    for pass in 0..2 {
+        if pass == 1 {
+            std::thread::sleep(Duration::from_millis(5));
+            let mut changed = file_data.clone();
+            changed[777_777] ^= 0x7f;
+            fs::write(src.join("large.bin"), changed)?;
+        }
+        let (sink, _events) = EventSink::new(EventLevel::Errors);
+        let counters = sink.counters.clone();
+        let (_, receiver) = run_local_sync_with_policy_and_cache(
+            vec![SourceSpec {
+                root: Arc::new(SafeRoot::open(&src)?),
+                path: Vec::new(),
+                trailing_slash: true,
+            }],
+            DestSpec {
+                root: Arc::new(SafeRoot::open(&dst)?),
+                path: Vec::new(),
+                trailing_slash: true,
+                protect_root: false,
+            },
+            options.clone(),
+            platform(),
+            sink,
+            CancellationToken::new(),
+            tuning.clone(),
+            receive_policy.clone(),
+            Some(cache.clone()),
+        )
+        .await?;
+        if pass == 1 {
+            assert!(counters.signature_cache_hits.load(Ordering::Relaxed) > 0);
+            assert!(receiver.disk.read_bytes >= 2 << 20);
+        }
+    }
+
+    Ok(())
 }
 
 #[tokio::test]

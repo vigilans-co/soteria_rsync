@@ -516,12 +516,12 @@ fn exit_codes_and_reporters() {
     };
     let summary = format_two_line_summary(&sender, &receiver, Some(&net), 2_000_000, false);
     assert!(summary.contains("speedup"));
-    let text = format_stats_text(&sender, &receiver, Some(&net), 2_000_000, 8, false);
+    let text = format_stats_text(&sender, &receiver, Some(&net), 2_000_000, 8, false, 0, 0);
     assert!(text.contains("Network (QUIC)"));
     assert!(text.contains("Estimated time saved"));
     assert!(text.contains("Bottleneck:"));
     assert!(text.contains("finalize"));
-    let json = format_stats_json(&sender, &receiver, Some(&net), 2_000_000, 8).unwrap();
+    let json = format_stats_json(&sender, &receiver, Some(&net), 2_000_000, 8, 0, 0).unwrap();
     let val: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(val["schema"], 1);
 
@@ -549,6 +549,7 @@ fn daemon_config_validation_and_policy_checks() {
     let auth_keys = tmp.path().join("authorized_keys");
     let mod_rw = tmp.path().join("mod_rw");
     let mod_ro = tmp.path().join("mod_ro");
+    let signature_cache = tmp.path().join("signature-cache");
     fs::create_dir_all(mod_rw.join("real")).unwrap();
     fs::create_dir_all(&mod_ro).unwrap();
     fs::write(mod_rw.join("real/file.txt"), b"ok").unwrap();
@@ -571,6 +572,7 @@ host_key = "{}"
 authorized_keys = "{}"
 min_identity = "any"
 congestion = "cubic"
+stream_window = "32M"
 
 [limits]
 max_sessions = 10
@@ -592,6 +594,7 @@ symlinks = "safe"
 append_only = false
 max_file_size = "1G"
 max_partial_age = "24h"
+signature_cache = "{}"
 allow = ["alice", "ghost"]
 
 [[module]]
@@ -605,6 +608,7 @@ allow = ["alice"]
             host_key.display(),
             auth_keys.display(),
             mod_rw.display(),
+            signature_cache.display(),
             mod_ro.display()
         ),
     )
@@ -616,12 +620,17 @@ allow = ["alice"]
     // "ghost" is not in authorized_keys -> warning
     assert_eq!(cfg.warnings.len(), 1);
     assert_eq!(cfg.min_identity, MinIdentity::Any);
+    assert_eq!(cfg.stream_window, 32 << 20);
     assert!(!cfg.modules[0].allow_delete);
     assert_eq!(
         cfg.modules[0].receive_policy.force_uid,
         Some(rustix::process::geteuid().as_raw())
     );
     assert_eq!(cfg.modules[0].max_delete, Some(7));
+    assert_eq!(
+        cfg.modules[0].signature_cache.as_ref(),
+        Some(&signature_cache)
+    );
     assert_eq!(cfg.modules[0].receive_policy.max_file_size, Some(1 << 30));
     assert_eq!(
         cfg.modules[0].receive_policy.max_partial_age,
@@ -786,6 +795,14 @@ allow = ["alice"]
                 auth_keys.display()
             ),
             "zero streams",
+        ),
+        (
+            &format!(
+                "[server]\nhost_key=\"{}\"\nauthorized_keys=\"{}\"\nstream_window=\"4M\"\n",
+                host_key.display(),
+                auth_keys.display()
+            ),
+            "stream window below minimum",
         ),
         (
             &format!(

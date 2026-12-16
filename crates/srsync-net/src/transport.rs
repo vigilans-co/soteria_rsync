@@ -33,7 +33,7 @@ impl Default for TransportTuning {
     fn default() -> Self {
         Self {
             max_peer_bidi_streams: 64,
-            stream_window: 8 << 20,
+            stream_window: 16 << 20,
             connection_window: 64 << 20,
             idle_timeout: Duration::from_secs(30),
             keep_alive: Duration::from_secs(5),
@@ -47,8 +47,9 @@ pub fn transport_config(t: &TransportTuning) -> Arc<quinn::TransportConfig> {
     c.max_concurrent_bidi_streams(t.max_peer_bidi_streams.into());
     c.max_concurrent_uni_streams(8u32.into());
     c.stream_receive_window(t.stream_window.into());
-    c.receive_window(t.connection_window.into());
-    c.send_window(t.connection_window as u64);
+    let connection_window = t.connection_window.max(t.stream_window);
+    c.receive_window(connection_window.into());
+    c.send_window(connection_window as u64);
     c.datagram_receive_buffer_size(None);
     c.keep_alive_interval(Some(t.keep_alive));
     if let Ok(idle) = t.idle_timeout.try_into() {

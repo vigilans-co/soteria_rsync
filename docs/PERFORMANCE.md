@@ -41,15 +41,15 @@ produce each gain, and where `srsync` is currently *not* faster. It complements
 | Bottleneck in legacy rsync | What srsync does instead | Where in the code | Expected effect |
 |---|---|---|---|
 | One TCP byte stream carries everything; one lost packet stalls all files (head-of-line blocking) | QUIC: many independent streams over one UDP connection; loss on one stream does not stall the others | `srsync-net/src/transport.rs`, `quic_link.rs` | Higher throughput on lossy and long-RTT links |
-| SSH channel flow-control window limits throughput on high bandwidth-delay paths | QUIC windows sized for the path: 8 MiB per stream, 64 MiB per connection, 8 MiB UDP socket buffers | `transport.rs` `TransportTuning::default`, `endpoint.rs` `bind` | Fills long fat pipes that a default SSH window cannot |
+| SSH channel flow-control window limits throughput on high bandwidth-delay paths | QUIC: 16 MiB default per stream (8–256 MiB configurable/adaptive), 64 MiB per connection, 8 MiB requested UDP socket buffers | `transport.rs` `TransportTuning::default`, `endpoint.rs` `bind` | More headroom for a lone large file on long-RTT paths |
 | Double encryption and framing (TLS-less rsync protocol inside SSH) and an extra process hop | One TLS 1.3 layer inside QUIC, in-process, no `ssh` subprocess | `srsync-net/src/tls.rs`, `endpoint.rs` | Less CPU per byte and fewer copies |
-| Files are transferred strictly one after another | Up to `--jobs` (default 8, cap 64) concurrent transfer streams | `srsync-engine/src/receiver.rs` `execute_transfers` | Overlaps disk, CPU and network latency across files |
+| Files are transferred strictly one after another | Up to `--jobs` (default 8, cap 64) concurrent streams, scheduled as each directory is compared | `srsync-engine/src/receiver.rs` `execute_transfers_streaming` | Overlaps scan, compare, disk, CPU and network latency |
 | Per-file request/response round trips dominate trees of small files | Files ≤ 64 KiB are batched, up to 256 files or 4 MiB per stream | `receiver.rs` `SMALL_FILE_THRESHOLD`, `BATCH_MAX_*` | Many fewer streams and round trips for small-file trees |
 | Fixed-size blocks plus a byte-by-byte rolling search on the sender; MD5/MD4 (or xxhash) strong checksums | FastCDC content-defined chunks, BLAKE3-128 hashes, hash-map lookup per chunk, rayon-parallel hashing | `srsync-delta/src/lib.rs` | Cheaper delta computation for large files; insert/delete resilient |
 | `--partial` keeps a partial file but it is only reused as the *only* basis | Partial file used as an additional delta basis next to the old destination file (up to 4 bases) | `receiver.rs`, `srsync-delta` `BasisIndex` | Interrupted transfers resume without resending data |
 | zlib compression of everything, including already-compressed media | zstd (level 3 default) per stream, skipped for 38 known compressed suffixes; file list zstd level 1 | `srsync-engine/src/compress.rs`, `sender.rs` | Less CPU wasted on JPEG/MP4/ZIP; better ratio and speed when it helps |
 | Receiver rewrites the whole file even when nothing changed (in a delta run with `--checksum`) | Lazy materialization: an all-matching delta never creates a new file | `receiver.rs` `LazyOutput` | No write amplification for unchanged large files |
-| Copying matched blocks goes through user space | `copy_file_range` (in-kernel), `FICLONE` reflink on Linux, preallocation on Linux and macOS | `srsync-fs/src/platform.rs` | Fewer copies; CoW sharing on Btrfs/XFS |
+| Copying matched blocks goes through user space | `copy_file_range`, clone-and-patch via Linux reflink and macOS `fclonefileat`, plus local-copy bypass | `srsync-fs/src/platform.rs`, `receiver.rs` | Fewer copies; CoW sharing on supported filesystems |
 | `--stats` tells you totals, not *why* it was slow | Per-stage busy/wait instrumentation and an automatic bottleneck verdict | `srsync-engine/src/stats.rs` `attribute_bottleneck` | Tuning is guided by data, not guesswork |
 
 The remainder of the document explains each row, then lists the honest exceptions
@@ -135,7 +135,7 @@ impl Default for TransportTuning {
     fn default() -> Self {
         Self {
             max_peer_bidi_streams: 64,
-            stream_window: 8 << 20,       // 8 MiB per stream
+            stream_window: 16 << 20,      // 16 MiB per stream by default
             connection_window: 64 << 20,  // 64 MiB per connection
             idle_timeout: Duration::from_secs(30),
             keep_alive: Duration::from_secs(5),
@@ -145,15 +145,15 @@ impl Default for TransportTuning {
 }
 ```
 
-and applied to every connection by `transport_config`, which also sets the send window to the
-connection window. One stream alone can keep 8 MiB in flight (≈ 640 Mbit/s at 100 ms RTT), and the
-connection as a whole up to 64 MiB, so with the default 8 jobs the connection window rather than
-any single stream is the limit. Compare a typical SSH channel window of a few MiB that applies to
-the *whole* rsync session.
+and applied to every connection by `transport_config`, which also sets the send window to at least
+the larger of the configured stream and connection windows. The stream window defaults to 16 MiB;
+the client can adapt it from a cached host RTT/rate sample, while client and server accept explicit
+values from 8 to 256 MiB. The connection window remains 64 MiB by default.
 
-`crates/srsync-net/src/endpoint.rs` `bind` requests 8 MiB UDP send and receive socket buffers and
-logs a debug hint when the kernel grants less than half of that (the README's "Kernel tuning"
-section shows the `net.core.rmem_max` / `wmem_max` sysctls).
+`crates/srsync-net/src/endpoint.rs` `bind` requests 8 MiB UDP send and receive socket buffers,
+emits a one-time warning when either granted value is below half the request, and retains the
+granted sizes for `--stats`. Linux also reports the socket's kernel drop count when `/proc/net/udp`
+is available; `contrib/sysctl.d/90-srsync.conf` raises the request limits.
 
 ### 3.3 Congestion control is selectable
 
@@ -206,8 +206,9 @@ Notes:
 
 ### 5.1 What happens
 
-After the receiver has compared the file list against the destination and decided what to
-transfer (`receiver.rs` `run_receiver`), it hands all jobs to `execute_transfers`. That function:
+As each directory listing is compared (`receiver.rs` `run_receiver`), jobs are sent to a bounded
+channel consumed by the streaming transfer scheduler. It begins before `ListFrame::End`, so scan,
+compare, and transfer can overlap. The scheduler:
 
 1. groups small files into batches ([§6](#6-small-file-batching)) and keeps whole-file and delta
    transfers as single units;
@@ -217,21 +218,9 @@ transfer (`receiver.rs` `run_receiver`), it hands all jobs to `execute_transfers
    (`sender.rs`, `tokio::task::spawn_blocking`) that opens the file fd-relative, reads 1 MiB slabs,
    optionally chunks/compresses, and pushes frames through a bounded channel to the stream.
 
-```rust
-// crates/srsync-engine/src/receiver.rs, execute_transfers (abridged)
-let concurrency = (ctx.options.jobs.min(ctx.tuning.max_transfer_streams)).max(1) as usize;
-let sem = Arc::new(Semaphore::new(concurrency));
-for unit in units {
-    let permit = sem.clone().acquire_owned().await?;
-    join_set.spawn(async move {
-        let _permit = permit;
-        match unit {
-            WorkUnit::Batch(batch) => run_batch_transfer(/* … */).await,
-            WorkUnit::Single(job) => run_single_transfer(/* … */).await,
-        }
-    });
-}
-```
+The job queue has capacity 128; a full queue backpressures compare. Batch jobs flush at 256 files,
+4 MiB, or 50 ms; whole and delta jobs dispatch immediately. Hard-link installation, deletion and
+directory finalization still wait until all transfers finish.
 
 ### 5.2 Why it is faster than rsync's serial transfer
 
@@ -378,7 +367,7 @@ Consequences:
 | Default level | zlib 6 | zstd 3 (`--compress-level 1..19`) |
 | Granularity | whole session stream | per transfer stream; one context per stream |
 | Already-compressed files | compressed anyway unless `--skip-compress` | skipped automatically for 38 suffixes (`compress.rs` `INCOMPRESSIBLE`: `heic`, `jpg`, `mov`, `mp4`, `zip`, `zst`, `7z`, `pdf`, …), plus `--skip-compress` |
-| File list | part of the stream | always its own zstd stream at level 1, flushed every 200 ms |
+| File list | part of the stream | always its own zstd stream at level 1, flushed every 10 ms |
 | Decoder memory | — | window capped (`window_log_max(24)`, 16 MiB) to bound memory against hostile peers |
 
 The per-file decision is made in `sender.rs` when a request is served: batches are always
@@ -433,9 +422,9 @@ name relative to that fd.
 
 | Stage | Where | Execution |
 |---|---|---|
-| Directory walk | sender | one blocking thread (`run_walk_and_encode`) |
-| File-list encoder | sender | one thread: frames → zstd level 1 → bounded channel, flushed every 200 ms |
-| Compare | receiver | inline in the receiver task as each directory listing arrives |
+| Directory walk | sender | bounded waves of parallel directory reads/filtering; ordered emission and ID allocation |
+| File-list encoder | sender | one thread: frames → zstd level 1 → bounded channel, flushed every 10 ms |
+| Compare | receiver | one async compare task; destination entry/stat lookup uses a reusable bounded metadata pool |
 | Signature (delta basis) | receiver | blocking worker, rayon-parallel hashing |
 | Read + delta + compress | sender | one blocking worker per active transfer request |
 | Decompress + apply | receiver | one worker per active transfer (`--jobs`) |
@@ -552,24 +541,36 @@ explains each one in more depth and proposes concrete improvements.
 
 | Limitation | Detail | Impact | Possible fix |
 |---|---|---|---|
-| **Transfers start after the compare finishes** | `run_receiver` compares each directory as soon as its listing arrives (overlapping with the sender's scan), but collects all transfer jobs and calls `execute_transfers` only after `ListFrame::End`. rsync's incremental recursion starts transferring while still scanning. | On very large trees the first byte of data is delayed by the full scan and compare time. | Feed jobs into `execute_transfers` through a bounded channel as they are decided. |
-| **Single-threaded walk and compare** | The sender walk runs on one blocking thread; the receiver compares inline. `EngineTuning::io_threads` (`min(2 × cores, 16)`) is currently used only to size the stage meters. | A no-change re-run of millions of files is limited by one core's `lstat` rate on each side, much like rsync (H2). | A walk/compare worker pool as described in `ARCHITECTURE.md` §8.1–8.2. |
+| **Transfers start after the compare finishes** | Transfer jobs are now sent to a bounded scheduler while listings are still being compared; small batches flush at 256 files, 4 MiB, or 50 ms. | The first transferred bytes can overlap the remaining scan and compare, though compare stays sequential. | Implemented in `receiver.rs`; measure first-byte latency on deep trees. |
+| **Single-threaded walk and compare** | Sender directory reads use bounded parallel waves; receiver destination name/stat lookup uses a reusable bounded metadata pool. `io_threads` now controls both paths. | Directory metadata work can use multiple cores; the current sender wave prefetch still serializes listing emission and FileId allocation. | Implemented in `sender.rs` and `srsync-fs/src/platform.rs`; a bulk macOS `getattrlistbulk` path remains future work. |
 | **One QUIC connection** | All streams share one connection, encrypted by one core. | Expected ceiling of ≈ 3–5 Gbit/s per session (H5). | `Control::Join` is reserved in the protocol for multiple connections per session (`ARCHITECTURE.md` §6.9). |
-| **Per-stream window on a single large file** | A single large file uses one stream with an 8 MiB window. In a live run the debug log showed `peer claims to be blocked at stream level` while one 44 MiB file was the last active transfer. | On high-RTT paths, a lone large file may be limited by the stream window. | Raise or make `stream_window` configurable, or split large files across several streams. |
-| **Signature built from scratch every time** | Each delta reads and BLAKE3-hashes the entire old file on the receiver to build its signature ([§7.5](#75-chunk-size-across-runs-no-size-cliff)). rsync does the same, so this is parity rather than a regression. | A small change to a large file still costs a full read of the old file on the receiver; on slow disks this can exceed the network time. | Cache signatures keyed by file identity and chunk parameters. |
-| **No macOS clone path** | macOS has preallocation, but no `clonefile`/`fcopyfile` equivalent to Linux `copy_file_range` / `FICLONE`. | Matched data is copied through user space on APFS. | Add `fclonefileat`/`fcopyfile` behind `#[cfg(target_os = "macos")]`. |
-| **UDP buffer limits** | Default kernel limits (`net.core.rmem_max` on Linux, `kern.ipc.maxsockbuf` on macOS) may be lower than the requested 8 MiB. | Packet drops at high rates. | Apply the README's kernel tuning. |
+| **Per-stream window on a single large file** | Default is now 16 MiB; `--stream-window` and client/server config accept 8–256 MiB. When no explicit value is set, the client uses a prior host RTT/rate sample to choose a bounded BDP-based value. | A window still cannot exceed the 64 MiB connection window, and one stream may remain limited on very long, very fast paths. | Configurable window shipped; splitting one file across streams remains protocol work. |
+| **Signature built from scratch every time** | Optional receiver cache keys signatures by device, inode, size, mtime, and chunk parameters; hits avoid the pre-transfer basis read. After an install, cache population currently rereads and hashes the new file and is included in receiver disk/hash statistics. | A cache hit moves the read off the critical pre-transfer path, but does not reduce total bytes read across a changed-file run until signature generation is integrated with the write/chunk pipeline. | Cache storage and validation are implemented in `signature_cache.rs`; eliminating the refresh read is future work. |
+| **macOS clone path** | APFS delta materialization uses `fclonefileat` and patches changed ranges; unsupported filesystems fall back to ordinary copying. | APFS can share unchanged blocks; `fcopyfile` is not used. | Implemented behind `#[cfg(target_os = "macos")]`; not executed on this Linux host. |
+| **UDP buffer limits** | The endpoint reports granted send/receive buffer sizes, warns once when either is below half the 8 MiB request, and Linux stats include `/proc/net/udp{,6}` drops. | Kernel drop counts are local endpoint observations and are unavailable on macOS. | Added `contrib/sysctl.d/90-srsync.conf`; README documents Linux and macOS tuning. |
 | **Handshake size** | PQ certificates and key shares enlarge the handshake. | Negligible except for very small transfers on very slow links. | — (security requirement). |
-| **Local copies** | `srsync a/ b/` uses the same engine over an in-memory link; it gains parallel transfers but not network effects. | Compared with `cp -a` or `rsync` locally, expect similar speed, bounded by disk. | — |
+| **Local copies** | Whole/delta local jobs can bypass framing via reflink or `copy_range`; source metadata is rechecked and changed sources fall back to the normal transfer path. | The fast path applies to regular files; small-file batches and special files still use the in-memory link. | Implemented; `--stats` reports local fast copies. |
 
 ---
 
 ## 15. Improving the not-yet-faster cases
 
-This section takes each limitation from [§14](#14-where-srsync-is-not-yet-faster) in turn: how the
-code behaves today, why that costs time, what to change (in order of expected payoff), whether the
-change affects the wire protocol, and how to tell from `--stats` that it worked. The code snippets
-are *sketches* for whoever implements them; they have not been compiled.
+This section records implementation guidance and current status for each limitation from
+[§14](#14-where-srsync-is-not-yet-faster). Several original suggestions are now shipped; the
+status summary below supersedes any older “Today” or “Suggestions” wording retained in the detailed
+design notes. Code snippets remain sketches, not compiled implementation fragments.
+
+| Item | Current status |
+|---|---|
+| 1 — streaming transfers | Implemented with a bounded receiver job channel and 50 ms small-file batch flush. |
+| 2 — parallel scan/compare | Implemented as ordered parallel sender read waves and parallel destination metadata lookup. |
+| 3 — multiple QUIC connections | Deferred; requires a negotiated join token and capability. |
+| 4 — large-file stream window | 16 MiB default and 8–256 MiB configurable; adaptive BDP selection uses cached host samples. Splitting a file remains deferred. |
+| 5 — signature cache | Implemented as an optional bounded, validated, no-follow cache; hits avoid basis reads before transfer, while post-install cache refresh currently rereads the new file and is counted in stats. |
+| 6 — macOS clone path | Implemented with APFS `fclonefileat` and clone-and-patch; macOS execution remains unverified here. |
+| 7 — UDP buffers | One-time visible warning, local stats, Linux kernel drop parsing, and a sysctl drop-in implemented; macOS drop counters are unavailable. |
+| 8 — handshake size | No change; post-quantum handshake cost remains an intentional security trade-off. |
+| 9 — local copy bypass | Implemented for eligible regular files with source re-stat and stream fallback. |
 
 Ground rules for every item:
 
@@ -597,7 +598,7 @@ receiver opens the transfer streams, the change is entirely on the receiving sid
 **Suggestions.**
 
 1. **Stream jobs into the transfer scheduler (main fix, no protocol change).** Replace the
-   `Vec<FileTransferJob>` with a bounded `tokio::sync::mpsc` channel. Start `execute_transfers` as
+   `Vec<FileTransferJob>` with a bounded `tokio::sync::mpsc` channel. Start the streaming scheduler as
    a task before the list loop, and have it pull jobs from the channel, batch them, and dispatch
    them under the existing semaphore.
 
@@ -613,16 +614,12 @@ receiver opens the transfer streams, the change is entirely on the receiving sid
    xfer.await??;
    ```
 
-2. **Batch with a size-or-time flush.** Today batches are formed from the complete job list. With
-   streaming, a batcher should close a batch at `BATCH_MAX_FILES`, at `BATCH_MAX_BYTES`, or after a
-   short timeout (for example 50 ms) so that the last few small files of a slow directory do not
-   wait for more company. Large files (whole or delta) can be dispatched immediately.
+2. **Batch with a size-or-time flush.** Implemented: the batcher closes at `BATCH_MAX_FILES`,
+   `BATCH_MAX_BYTES`, or after 50 ms; large files (whole or delta) dispatch immediately.
 
-3. **Share the directory and ID tables safely.** `dir_table` and `id_map` are wrapped in `Arc`
-   only after the compare today. With streaming, the compare keeps adding directories while
-   transfers read them, so they need interior mutability: an `RwLock`, or append-only tables
-   indexed by `DirId`. The compare already creates a directory before any job inside it is
-   produced, so a job never refers to a directory that does not exist yet.
+3. **Share the directory and ID tables safely.** Implemented with `RwLock`-protected directory and
+   ID maps, and a shared installed-entry map. A directory is registered before jobs within it are
+   submitted.
 
 4. **Leave the later phases where they are.** Hard links (which need their targets installed),
    `--delete` (which needs the full list and the `io_errors` count) and bottom-up directory
@@ -667,7 +664,7 @@ one thread issuing `getdents` and `statx`/`fstatat` calls, the same ceiling rsyn
        let (job_rx, job_tx, out_tx) = (job_rx.clone(), job_tx.clone(), out_tx.clone());
        std::thread::spawn(move || walk_worker(job_rx, job_tx, out_tx)); // stat + filter
    }
-   // encoder thread: assigns DirIds, enforces parent-before-child, encodes, flushes every 200 ms
+   // encoder thread: assigns DirIds, enforces parent-before-child, encodes, flushes every 10 ms
    ```
 
    The tricky parts are termination (count outstanding jobs, since workers also produce jobs) and
@@ -729,34 +726,26 @@ connections until the disk or the NIC is the limit, and per-core CPU use is spre
 
 ### 15.4 A single large file held back by its stream window
 
-**Today.** A file is sent on one transfer stream whose receive window is 8 MiB
-(`TransportTuning::stream_window`). With several transfers running, the 64 MiB connection window
+**Today.** A file is sent on one transfer stream whose receive window defaults to 16 MiB
+(`TransportTuning::stream_window`), configurable from 8 to 256 MiB. With several transfers running, the 64 MiB connection window
 is shared and the link stays full. When one large file is the *last* active transfer, it alone
-has to fill the path, and a stream can then have at most 8 MiB in flight: about 640 Mbit/s at
-100 ms RTT, or 67 Mbit/s at 1 s RTT (satellite).
+has to fill the path, and a stream can then have at most its configured window in flight. The
+default 16 MiB supports about 1.34 Gbit/s at 100 ms RTT or 134 Mbit/s at 1 s RTT.
 
 The live 88 MiB pull quoted earlier logged `peer claims to be blocked at stream level` repeatedly
-while the 44 MiB `Sam-selected.zip` was the last file in flight. On that LAN (1–2 ms RTT) an 8 MiB
+while the 44 MiB `Sam-selected.zip` was the last file in flight. On that LAN (1–2 ms RTT) a 16 MiB
 window is far more than the bandwidth-delay product, so the message mainly means the receiving
 application was not reading as fast as data arrived (the `apply` stage writes and hashes the
 file). On long paths the window itself becomes the limit.
 
 **Suggestions.**
 
-1. **Raise the default and make it configurable (no protocol change).** In quinn 0.11 the
-   per-stream receive window is a `TransportConfig::stream_receive_window` setting, fixed for the
-   whole connection when it is configured; only the connection-level window can be changed later
-   (`Connection::set_receive_window`). The window is advertised by the receiving side, so each side
-   can choose it alone. Raising the default to 16–32 MiB costs little: memory in flight stays
-   bounded by the 64 MiB connection window no matter how many streams are open. Add a
-   `stream_window` option to the client configuration (per host, like `congestion`) and to
-   `srsyncd.toml`, so long-RTT links can use, for example, `stream_window = 64 MiB`.
-2. **Pick the value from the path when it is known.** A useful rule is
-   `stream_window = clamp(2 × rate × RTT, 8 MiB, connection_window)`. The RTT is only known after
-   the handshake, which is too late for the current connection, but the client can remember the
-   last RTT per host (next to `known_hosts`) and use it for the next run, or take `rate` from
-   `--bwlimit`. The connection window can be raised at runtime with `set_receive_window` when
-   the measured bandwidth-delay product exceeds 64 MiB.
+1. **Select a useful bounded window (implemented, no protocol change).** In quinn 0.11 the
+   per-stream receive window is fixed when the connection is configured. Each receiving peer sets
+   its own advertised value. The default is 16 MiB; explicit client/server settings accept 8–256
+   MiB, and the client remembers host RTT/rate samples and uses
+   `clamp(2 × rate × RTT, 16 MiB, 256 MiB)` unless overridden. A configured `--bwlimit` is used as
+   the rate input. The connection window is raised to at least the stream window.
 3. **Split very large files across several streams (protocol change).** Let the receiver request
    byte ranges of one file on several transfer streams (for example 4 ranges of a 10 GiB file),
    write them with `pwrite` at their offsets into the same preallocated temporary file, and verify
@@ -783,14 +772,13 @@ large files and is visible as a high `signature` `Busy%` in the pipeline table.
 
 **Suggestions.**
 
-1. **A signature cache on the receiver (no protocol change).** After a file is installed, the
-   receiver already knows its chunk hashes for free when the transfer was a delta, and can compute
-   them cheaply during a whole-file write. Store them in a cache keyed by
-   `(device, inode, size, mtime_ns, ChunkParams)`, for example in one cache file per destination
-   root under `$XDG_CACHE_HOME/srsync` (client) or a module-local directory configured by the
-   administrator (daemon). On the next delta, a cache hit with an unchanged key replaces the full
-   read. Any mismatch in the key falls back to reading the file, so a stale cache can cost time
-   but never correctness: the whole-file BLAKE3 check before install still protects the result.
+1. **A signature cache on the receiver (implemented, no protocol change).** The client accepts
+   `--signature-cache PATH` or client config; the daemon has a per-module `signature_cache` path.
+   Cache keys include `(device, inode, size, mtime, ChunkParams)`. A hit avoids the pre-transfer
+   basis read, and a miss falls back to building the signature normally. Current cache population
+   rereads and hashes the installed file after the transfer; the bytes are included in stats, so
+   the cache moves I/O off the critical pre-transfer path but does not yet reduce total bytes read
+   for a changed-file run. Computing signatures as output chunks are written is follow-up work.
 2. **Only cache when parameters will match.** The cached signature is usable only if the next
    run's `ChunkParams::for_size(new_size)` equals the cached parameters. Since the average chunk
    size changes only at power-of-two size boundaries, this holds for most edits. On a mismatch the
@@ -809,20 +797,20 @@ time drops to near zero.
 
 ### 15.6 Fast copies on macOS
 
-**Today.** `MacFs::copy_range` (`crates/srsync-fs/src/platform.rs`) always uses the
-`pread`/`pwrite` loop, and `MacFs::reflink` returns `Ok(false)`. Every matched chunk in a delta is
-copied through user space, and APFS's copy-on-write cloning is never used.
+**Today.** `MacFs::reflink` uses `fclonefileat`; APFS clones the basis file into the temporary
+destination and the receiver patches changed ranges. Unsupported filesystems fall back to the
+existing `pread`/`pwrite` copy path. The whole-file local-copy shortcut also tries this clone before
+using `copy_range`.
 
-**Suggestions** (all behind `#[cfg(target_os = "macos")]`, each `unsafe` block with a
-`// SAFETY:` comment, as the guidelines require):
+**Implementation details** (the `fclonefileat` call is behind `#[cfg(target_os = "macos")]` and
+has a `// SAFETY:` comment, as the guidelines require):
 
 1. **Whole-file clone with `fclonefileat`.** When a delta turns out to need most of the old file
    unchanged, clone the old file to the temporary name with `fclonefileat(src_fd, dst_dir_fd,
    tmp_name, 0)` and then patch only the changed ranges with `pwrite`. On APFS this is an
    instant metadata operation, and unchanged blocks are shared on disk. Fall back to the current
    path on `ENOTSUP` or `EXDEV` (other filesystems, other volumes).
-2. **Implement `reflink`.** Map `MacFs::reflink` to `fclonefileat` so the existing callers that use
-   Linux `FICLONE` get the same behavior on macOS.
+2. The existing `PlatformFs::reflink` callers now use the same clone-and-patch flow on macOS and Linux.
 3. **Larger, aligned copies.** For the remaining `copy_range` calls, enlarge the buffer (1–4 MiB),
    disable caching for one-shot data with `F_NOCACHE`, and coalesce adjacent `Copy` operations
    (already done in `compute_delta_borrowed`) into single calls.
@@ -900,9 +888,9 @@ it does more work than a plain copy.
 | 8 | [§15.3](#153-scale-beyond-one-quic-connection) Multiple connections | Only above ~3–5 Gbit/s | Large | Yes |
 | 9 | [§15.9](#159-local-copies) Local copy bypass | Local copies only | Small–medium | No |
 
-Items 1–6 and 9 need no protocol change and can be shipped to clients and servers independently.
-Items 7 and 8 change the protocol and must be negotiated with a capability bit so that old and new
-peers keep working together, as the project guidelines require for any `srsync-proto` change.
+Items 1, 2, 4.1–4.2, 5, 6, 7 and 9 are implemented without changing the protocol. Item 4.3 (range
+requests) and multiple connections remain protocol changes and are deferred; the handshake item
+is an intentional non-change.
 
 ---
 
@@ -931,21 +919,21 @@ Defaults can be set per host in the client configuration (`jobs`, `compress`, `c
 | Constant | Value | Location |
 |---|---|---|
 | `max_peer_bidi_streams` | 64 | `srsync-net/src/transport.rs` |
-| `stream_window` | 8 MiB | `srsync-net/src/transport.rs` |
+| `stream_window` | 16 MiB default; 8–256 MiB configurable | `srsync-net/src/transport.rs`; client and daemon config |
 | `connection_window` (= send window) | 64 MiB | `srsync-net/src/transport.rs` |
 | `keep_alive` / `idle_timeout` | 5 s / 30 s | `srsync-net/src/transport.rs` |
 | Congestion controller | CUBIC (BBR optional) | `srsync-net/src/transport.rs` |
 | `UDP_BUFFER_BYTES` | 8 MiB | `srsync-net/src/transport.rs`, used in `endpoint.rs` |
 | `--jobs` default | 8 | `srsync-cli/src/client.rs` |
 | `max_transfer_streams` | 64 | `srsync-engine/src/lib.rs` `EngineTuning` |
-| `io_threads` | `min(2 × cores, 16)` (meters only today) | `srsync-engine/src/lib.rs` `EngineTuning` |
+| `io_threads` | `min(2 × cores, 16)` | `srsync-engine/src/lib.rs` `EngineTuning`; sender walk and filesystem metadata workers |
 | `SMALL_FILE_THRESHOLD` | 64 KiB | `srsync-engine/src/receiver.rs` |
 | `BATCH_MAX_FILES` / `BATCH_MAX_BYTES` | 256 / 4 MiB | `srsync-engine/src/receiver.rs` |
 | `DELTA_MIN_SIZE` | 256 KiB | `srsync-engine/src/receiver.rs` |
 | `PARTIAL_MIN_SIZE` | 1 MiB | `srsync-engine/src/receiver.rs` |
 | `MAX_VERIFY_RETRIES` | 2 | `srsync-engine/src/receiver.rs` |
 | `READ_SLAB` | 1 MiB | `srsync-engine/src/sender.rs` |
-| List flush interval / list zstd level | 200 ms / 1 | `srsync-engine/src/sender.rs` |
+| List flush interval / list zstd level | 10 ms / 1 | `srsync-engine/src/sender.rs` |
 | `PUMP_SLAB` × `PUMP_QUEUE` | 256 KiB × 4 | `srsync-engine/src/bridge.rs` |
 | `--bwlimit` burst | `max(64 KiB, rate × 100 ms)` | `srsync-engine/src/bridge.rs` |
 | zstd default level | 3 (range 1–19) | `srsync-cli/src/client.rs` |

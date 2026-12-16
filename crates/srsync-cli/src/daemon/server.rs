@@ -169,6 +169,7 @@ pub async fn run_serve(args: ServeArgs) -> Result<(), CliError> {
 
     let tuning = TransportTuning {
         max_peer_bidi_streams: validated.max_streams_per_session as u32 + 4,
+        stream_window: validated.stream_window,
         idle_timeout: validated.idle_timeout,
         congestion: validated.congestion,
         ..TransportTuning::default()
@@ -639,10 +640,21 @@ async fn handle_connection(
                 }
             });
 
+            let sig_cache = grant.signature_cache.as_ref().and_then(|path| {
+                match srsync_engine::SigCache::new(path) {
+                    Ok(cache) => Some(Arc::new(cache)),
+                    Err(error) => {
+                        tracing::warn!(path = %path.display(), %error, "signature cache unavailable");
+                        None
+                    }
+                }
+            });
             let ctx = SessionCtx {
                 link: link.clone(),
                 options: Arc::new(opts),
                 receive_policy: Arc::new(grant.receive_policy.clone()),
+                sig_cache,
+                local: None,
                 caps: neg_caps,
                 fs: platform(),
                 events: event_sink,
@@ -666,7 +678,16 @@ async fn handle_connection(
                         trailing_slash: rp.trailing_slash,
                         protect_root: true,
                     };
+                    let cache_hit_counter = ctx.events.counters.clone();
+                    let module_name = grant.module_name.clone();
                     let recv_res = run_receiver(ctx, dest).await;
+                    tracing::info!(
+                        module = %module_name,
+                        signature_cache_hits = cache_hit_counter
+                            .signature_cache_hits
+                            .load(std::sync::atomic::Ordering::Relaxed),
+                        "receiver session completed"
+                    );
                     if recv_res.is_err() {
                         cancel.cancel();
                     }
@@ -864,6 +885,7 @@ mod tests {
             authorized_keys_path: PathBuf::from("authorized_keys"),
             min_identity: MinIdentity::Any,
             congestion: Congestion::Cubic,
+            stream_window: 16 << 20,
             max_sessions: 8,
             max_sessions_per_key: 4,
             max_streams_per_session: 8,
@@ -882,6 +904,7 @@ mod tests {
                 max_bw: None,
                 receive_policy: ReceivePolicy::default(),
                 max_delete: None,
+                signature_cache: None,
             }],
             warnings: Vec::new(),
         }

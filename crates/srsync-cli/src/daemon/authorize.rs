@@ -33,6 +33,7 @@ pub struct Grant {
     pub max_streams: u16,
     pub receive_policy: ReceivePolicy,
     pub max_delete: Option<u64>,
+    pub signature_cache: Option<PathBuf>,
 }
 
 /// Ordered authorization checks on `Hello` (§13.3).
@@ -148,6 +149,7 @@ pub fn authorize(
         max_streams,
         receive_policy: module.receive_policy,
         max_delete,
+        signature_cache: module.signature_cache,
     })
 }
 
