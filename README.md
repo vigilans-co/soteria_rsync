@@ -1505,6 +1505,8 @@ sudo install -m 0755 "srsync-${VERSION}-${TARGET}/srsync" /usr/local/bin/srsync
 * [`docs/AUTHN_AUTHZ_ARCHITECTURE.md`](docs/AUTHN_AUTHZ_ARCHITECTURE.md) — how authentication and
   authorization work, the post-quantum cryptography they rely on, and how srsync compares with
   the rsync daemon and rsync over SSH.
+* [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) — how the transport, engine and filesystem layer
+  are built to outperform TCP-based rsync, current limitations, measurement method and tuning guide.
 * [`docs/THREAT_MODEL_STRIDE.md`](docs/THREAT_MODEL_STRIDE.md) — STRIDE threat model, findings and
   operator hardening checklist.
 * [`docs/INITIAL_ANALYSIS.md`](docs/INITIAL_ANALYSIS.md) — the analysis that motivated the project.

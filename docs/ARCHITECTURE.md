@@ -1757,11 +1757,14 @@ the size from the list) and sent in the request:
 | 1 GiB | 128 KiB | 32 KiB | 512 KiB | ≈ 8,000 | ≈ 160 KiB |
 | ≥ 8 GiB | 1 MiB | 256 KiB | 4 MiB | ≈ size / 1 MiB | ≈ 20 bytes per chunk |
 
-Known trade-off: when a file grows across a power-of-two size bucket between two runs, the chunk
-size doubles, old chunks no longer match, and that one sync degenerates to a whole-file transfer.
+There is no size cliff between runs: the receiver chunks the old file with the parameters derived
+from the *new* size and the sender reuses exactly those parameters, so both files are always
+chunked identically, even when the file crossed a power-of-two size between runs. The cost is that
+the basis is read and hashed in full for every delta (see `PERFORMANCE.md` §15.5 for a proposed
+signature cache).
 
 **Signature.** For each basis the receiver sends `(len, BLAKE3-128)` per chunk in file order.
-Offsets are implied by the lengths. Chunk hashing is parallelised with rayon across the chunks of
+Offsets are implied by the lengths. Chunk hashing is parallelized with rayon across the chunks of
 one window.
 
 **The reference implementation below was run against these scenarios** (24 MiB basis of random
