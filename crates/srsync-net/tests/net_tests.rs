@@ -210,6 +210,24 @@ fn daemon_minimum_identity_defaults_to_ml_dsa65() {
     assert!(!MinIdentity::default().allows(KeyAlgorithm::Ed25519));
 }
 
+#[test]
+fn tls_config_rejects_certificate_and_private_key_mismatch() {
+    let mut identity = Identity::generate(KeyAlgorithm::MlDsa65).unwrap();
+    let other = Identity::generate(KeyAlgorithm::MlDsa65).unwrap();
+    identity.cert = other.cert;
+    let trust = Arc::new(HostTrust::tofu());
+    let tuning = TransportTuning::default();
+
+    assert!(matches!(
+        server_config(&identity, trust.clone(), &tuning),
+        Err(NetError::Tls(_))
+    ));
+    assert!(matches!(
+        client_config(&identity, trust, &tuning),
+        Err(NetError::Tls(_))
+    ));
+}
+
 #[tokio::test]
 async fn pq_mutual_tls_quic_handshake_auth_retry_and_scan() {
     let server_id = Identity::generate(KeyAlgorithm::MlDsa65).unwrap();
@@ -280,6 +298,10 @@ async fn pq_mutual_tls_quic_handshake_auth_retry_and_scan() {
     .await
     .unwrap();
     assert_eq!(peer.peer_fingerprint, server_id.fingerprint());
+    assert_eq!(
+        peer_fingerprint(&peer.connection).unwrap(),
+        server_id.fingerprint()
+    );
     let link = QuicLink::new(
         peer.connection,
         peer.handshake_us,

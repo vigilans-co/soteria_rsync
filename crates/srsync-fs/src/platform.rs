@@ -754,3 +754,226 @@ pub fn raise_nofile_limit() {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{Read, Seek, SeekFrom};
+
+    struct DefaultReadDirFs;
+
+    impl PlatformFs for DefaultReadDirFs {
+        fn read_dir(&self, dir: BorrowedFd<'_>, out: &mut Vec<RawEntry>) -> io::Result<()> {
+            read_dir_common(dir, out)
+        }
+
+        fn probe(&self, _dir: BorrowedFd<'_>) -> io::Result<FsCaps> {
+            Ok(FsCaps::default())
+        }
+
+        fn copy_range(
+            &self,
+            _src: BorrowedFd<'_>,
+            _src_off: u64,
+            _dst: BorrowedFd<'_>,
+            _dst_off: u64,
+            _len: u64,
+        ) -> io::Result<u64> {
+            Ok(0)
+        }
+
+        fn reflink(
+            &self,
+            _src: BorrowedFd<'_>,
+            _dst_dir: BorrowedFd<'_>,
+            _dst_name: &[u8],
+        ) -> io::Result<bool> {
+            Ok(false)
+        }
+
+        fn preallocate(&self, _file: BorrowedFd<'_>, _len: u64) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn advise_sequential(&self, _file: BorrowedFd<'_>) {}
+
+        fn sync(&self, _fd: BorrowedFd<'_>) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn list_xattrs(&self, _file: BorrowedFd<'_>) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+            Ok(Vec::new())
+        }
+
+        fn set_xattrs(
+            &self,
+            _file: BorrowedFd<'_>,
+            _xattrs: &[(Vec<u8>, Vec<u8>)],
+        ) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn names(entries: &[RawEntry]) -> Vec<Vec<u8>> {
+        let mut names = entries
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn copy_range_fallback_handles_offsets_zero_length_and_eof() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_path = tmp.path().join("source");
+        let dst_path = tmp.path().join("destination");
+        fs::write(&src_path, b"abcdefgh").unwrap();
+        fs::write(&dst_path, b"..........\0\0").unwrap();
+        let src = File::open(src_path).unwrap();
+        let dst = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&dst_path)
+            .unwrap();
+
+        assert_eq!(
+            copy_range_pread_pwrite(src.as_fd(), 2, dst.as_fd(), 3, 4).unwrap(),
+            4
+        );
+        assert_eq!(
+            copy_range_pread_pwrite(src.as_fd(), 8, dst.as_fd(), 0, 4).unwrap(),
+            0
+        );
+        assert_eq!(
+            copy_range_pread_pwrite(src.as_fd(), 6, dst.as_fd(), 0, 8).unwrap(),
+            2
+        );
+        assert_eq!(
+            copy_range_pread_pwrite(src.as_fd(), 0, dst.as_fd(), 0, 0).unwrap(),
+            0
+        );
+
+        let mut contents = Vec::new();
+        let mut dst = dst;
+        dst.seek(SeekFrom::Start(0)).unwrap();
+        dst.read_to_end(&mut contents).unwrap();
+        assert_eq!(&contents[3..7], b"cdef");
+        assert_eq!(&contents[..2], b"gh");
+    }
+
+    #[test]
+    fn read_dir_parallel_handles_fallback_single_entry_and_parallel_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = File::open(tmp.path()).unwrap();
+        let mut entries = vec![RawEntry {
+            name: b"stale".to_vec(),
+            kind: EntryKind::File,
+            size: 0,
+            mtime: Timestamp { secs: 0, nanos: 0 },
+            mode: 0,
+            uid: 0,
+            gid: 0,
+            dev: 0,
+            ino: 0,
+            nlink: 0,
+        }];
+
+        read_dir_parallel_common(dir.as_fd(), &mut entries, 1).unwrap();
+        assert!(entries.is_empty());
+
+        fs::write(tmp.path().join("one"), b"1").unwrap();
+        read_dir_parallel_common(dir.as_fd(), &mut entries, 4).unwrap();
+        assert_eq!(names(&entries), vec![b"one".to_vec()]);
+
+        fs::write(tmp.path().join("two"), b"22").unwrap();
+        fs::create_dir(tmp.path().join("three")).unwrap();
+        read_dir_parallel_common(dir.as_fd(), &mut entries, 4).unwrap();
+        assert_eq!(
+            names(&entries),
+            vec![b"one".to_vec(), b"three".to_vec(), b"two".to_vec()]
+        );
+        assert!(entries.iter().any(|entry| entry.kind == EntryKind::Dir));
+    }
+
+    #[test]
+    fn platform_trait_default_parallel_method_delegates_to_read_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("entry"), b"data").unwrap();
+        let dir = File::open(tmp.path()).unwrap();
+        let mut entries = Vec::new();
+
+        DefaultReadDirFs
+            .read_dir_parallel(dir.as_fd(), &mut entries, 8)
+            .unwrap();
+
+        assert_eq!(names(&entries), vec![b"entry".to_vec()]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_filesystem_copy_preallocation_reflink_and_xattrs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_path = tmp.path().join("source");
+        let dst_path = tmp.path().join("destination");
+        fs::write(&src_path, b"copy me").unwrap();
+        let src = File::open(&src_path).unwrap();
+        let dst = File::create(&dst_path).unwrap();
+        let dir = File::open(tmp.path()).unwrap();
+        let fs_ops = LinuxFs;
+
+        fs_ops.preallocate(dst.as_fd(), 0).unwrap();
+        fs_ops.preallocate(dst.as_fd(), 4096).unwrap();
+        fs_ops.advise_sequential(src.as_fd());
+        fs_ops.sync(dst.as_fd()).unwrap();
+        let caps = fs_ops.probe(dir.as_fd()).unwrap();
+        assert!(caps.case_sensitive);
+        assert!(caps.normalization_sensitive);
+
+        let mut entries = Vec::new();
+        fs_ops.read_dir(dir.as_fd(), &mut entries).unwrap();
+        assert!(entries.iter().any(|entry| entry.name == b"source"));
+        fs_ops
+            .read_dir_parallel(dir.as_fd(), &mut entries, 4)
+            .unwrap();
+        assert!(entries.iter().any(|entry| entry.name == b"destination"));
+
+        assert_eq!(
+            fs_ops
+                .copy_range(src.as_fd(), 0, dst.as_fd(), 0, 7)
+                .unwrap(),
+            7
+        );
+        assert_eq!(fs::read(&dst_path).unwrap(), b"copy me");
+
+        let cloned = fs_ops.reflink(src.as_fd(), dir.as_fd(), b"clone").unwrap();
+        if cloned {
+            assert_eq!(fs::read(tmp.path().join("clone")).unwrap(), b"copy me");
+        } else {
+            assert!(!tmp.path().join("clone").exists());
+        }
+
+        let xattrs = [(b"user.srsync-test".to_vec(), b"value".to_vec())];
+        match fs_ops.set_xattrs(dst.as_fd(), &xattrs) {
+            Ok(()) => assert!(
+                fs_ops
+                    .list_xattrs(dst.as_fd())
+                    .unwrap()
+                    .contains(&xattrs[0])
+            ),
+            Err(error)
+                if error.raw_os_error() == Some(libc::EOPNOTSUPP)
+                    || error.raw_os_error() == Some(libc::ENOTSUP)
+                    || error.raw_os_error() == Some(libc::EPERM) => {}
+            Err(error) => panic!("setting user xattr failed: {error}"),
+        }
+        assert_eq!(
+            fs_ops
+                .set_xattrs(dst.as_fd(), &[(b"user.invalid\0name".to_vec(), Vec::new())])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+}

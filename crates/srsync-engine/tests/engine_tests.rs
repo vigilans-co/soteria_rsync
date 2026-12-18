@@ -497,6 +497,128 @@ async fn receiver_mkpath_and_destination_directory_trailing_slash_cases() {
 }
 
 #[tokio::test]
+async fn sender_handles_file_operands_and_reports_missing_sources() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("single-file.bin");
+    let destination = tmp.path().join("destination");
+    fs::create_dir(&destination).unwrap();
+    fs::write(&source, b"single file operand").unwrap();
+
+    sync_dirs(
+        &source,
+        false,
+        &destination,
+        true,
+        SessionOptions::default(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fs::read(destination.join("single-file.bin")).unwrap(),
+        b"single file operand"
+    );
+
+    let missing = tmp.path().join("does-not-exist");
+    let error = sync_dirs(
+        &missing,
+        false,
+        &destination,
+        true,
+        SessionOptions::default(),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(error, EngineError::Protocol(_)),
+        "unexpected missing-source error: {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn sender_recurses_into_explicit_directory_operand_without_trailing_slash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("collection");
+    let destination = tmp.path().join("destination");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&destination).unwrap();
+    fs::create_dir(source.join("nested")).unwrap();
+    fs::write(source.join("keep.txt"), b"included").unwrap();
+    fs::write(source.join("ignored.o"), b"excluded").unwrap();
+    fs::write(source.join("nested/payload"), b"recursive").unwrap();
+
+    sync_dirs(
+        &source,
+        false,
+        &destination,
+        true,
+        SessionOptions {
+            recursive: true,
+            filters: vec![srsync_proto::FilterRule {
+                action: srsync_proto::FilterAction::Exclude,
+                pattern: b"*.o".to_vec(),
+            }],
+            ..SessionOptions::default()
+        },
+        false,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        fs::read(destination.join("collection/keep.txt")).unwrap(),
+        b"included"
+    );
+    assert_eq!(
+        fs::read(destination.join("collection/nested/payload")).unwrap(),
+        b"recursive"
+    );
+    assert!(!destination.join("collection/ignored.o").exists());
+}
+
+#[tokio::test]
+async fn sender_lists_contents_of_directory_entry_with_trailing_slash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("collection");
+    let destination = tmp.path().join("destination");
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&destination).unwrap();
+    fs::write(source.join("payload"), b"directory contents").unwrap();
+
+    let (events, mut event_rx) = EventSink::new(EventLevel::Debug);
+    let drain = tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+    run_local_sync_with_policy(
+        vec![SourceSpec {
+            root: Arc::new(SafeRoot::open(tmp.path()).unwrap()),
+            path: b"collection".to_vec(),
+            trailing_slash: true,
+        }],
+        DestSpec {
+            root: Arc::new(SafeRoot::open(&destination).unwrap()),
+            path: Vec::new(),
+            trailing_slash: true,
+            protect_root: false,
+        },
+        Arc::new(SessionOptions::default()),
+        platform(),
+        events,
+        CancellationToken::new(),
+        EngineTuning::default(),
+        Arc::new(ReceivePolicy::default()),
+    )
+    .await
+    .unwrap();
+    drain.await.unwrap();
+
+    assert_eq!(
+        fs::read(destination.join("payload")).unwrap(),
+        b"directory contents"
+    );
+    assert!(!destination.join("collection").exists());
+}
+
+#[tokio::test]
 async fn receiver_refuses_symlinks_and_applies_forced_owner_ids() {
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("src");

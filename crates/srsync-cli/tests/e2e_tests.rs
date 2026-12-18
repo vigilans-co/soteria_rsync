@@ -40,6 +40,142 @@ fn pseudo_bytes(len: usize, seed: u64) -> Vec<u8> {
 }
 
 #[test]
+fn cli_usage_and_key_error_paths() {
+    let help = srsync_bin().arg("--help").output().unwrap();
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("Usage:"));
+
+    let version = srsync_bin().arg("--version").output().unwrap();
+    assert!(version.status.success());
+    assert!(String::from_utf8_lossy(&version.stdout).contains("srsync"));
+
+    let unknown = srsync_bin().arg("--not-a-real-option").output().unwrap();
+    assert_eq!(unknown.status.code(), Some(EXIT_USAGE));
+
+    let no_operands = srsync_bin().output().unwrap();
+    assert_eq!(no_operands.status.code(), Some(EXIT_USAGE));
+    assert!(String::from_utf8_lossy(&no_operands.stdout).contains("Usage:"));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let key_path = tmp.path().join("identity.key");
+    let auth_path = tmp.path().join("authorized_keys");
+    let generated = srsync_bin()
+        .args([
+            "keygen",
+            "--output",
+            key_path.to_str().unwrap(),
+            "--name",
+            "test-key",
+        ])
+        .output()
+        .unwrap();
+    assert!(generated.status.success());
+
+    let duplicate = srsync_bin()
+        .args(["keygen", "--output", key_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!duplicate.status.success());
+
+    let missing_key = srsync_bin()
+        .args([
+            "key",
+            "show",
+            "--identity",
+            tmp.path().join("missing.key").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing_key.status.success());
+
+    let malformed_fingerprint = srsync_bin()
+        .args([
+            "key",
+            "trust",
+            "server.local",
+            "not-a-fingerprint",
+            "--known-hosts",
+            tmp.path().join("known_hosts").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(malformed_fingerprint.status.code(), Some(EXIT_USAGE));
+
+    let bad_duration = srsync_bin()
+        .args([
+            "key",
+            "scan",
+            "127.0.0.1",
+            "--connect-timeout",
+            "not-a-duration",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_duration.status.code(), Some(EXIT_USAGE));
+
+    for (family, host) in [("-4", "127.0.0.1"), ("-6", "::1")] {
+        let scan = srsync_bin()
+            .args([
+                "key",
+                "scan",
+                family,
+                host,
+                "--port",
+                "1",
+                "--connect-timeout",
+                "50ms",
+            ])
+            .output()
+            .unwrap();
+        assert!(!scan.status.success(), "unexpected scan success for {host}");
+    }
+
+    let public_line = String::from_utf8_lossy(
+        &srsync_bin()
+            .args(["key", "show", "--identity", key_path.to_str().unwrap()])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_owned();
+    let authorize = srsync_bin()
+        .args([
+            "key",
+            "authorize",
+            &public_line,
+            "--file",
+            auth_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(authorize.status.success());
+
+    let revoked = srsync_bin()
+        .args([
+            "key",
+            "revoke",
+            "test-key",
+            "--file",
+            auth_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(revoked.status.success());
+    let missing_revoke = srsync_bin()
+        .args([
+            "key",
+            "revoke",
+            "test-key",
+            "--file",
+            auth_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing_revoke.status.success());
+}
+
+#[test]
 fn cli_local_sync_keygen_completions_and_reports() {
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("src");

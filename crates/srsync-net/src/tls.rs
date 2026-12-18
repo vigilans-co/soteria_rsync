@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::sync::Arc;
 
 use rustls::crypto::CryptoProvider;
@@ -70,9 +71,13 @@ pub fn client_config<P: TrustPolicy>(
 
 /// The authenticated peer's fingerprint and algorithm, available once handshake has completed.
 pub fn peer_info(conn: &quinn::Connection) -> Result<(Fingerprint, KeyAlgorithm), NetError> {
-    let identity = conn
-        .peer_identity()
-        .ok_or_else(|| NetError::Tls("peer presented no identity".into()))?;
+    peer_info_from_identity(conn.peer_identity())
+}
+
+fn peer_info_from_identity(
+    identity: Option<Box<dyn Any>>,
+) -> Result<(Fingerprint, KeyAlgorithm), NetError> {
+    let identity = identity.ok_or_else(|| NetError::Tls("peer presented no identity".into()))?;
     let certs = identity
         .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
         .map_err(|_| NetError::Tls("unexpected peer identity type".into()))?;
@@ -84,4 +89,33 @@ pub fn peer_info(conn: &quinn::Connection) -> Result<(Fingerprint, KeyAlgorithm)
 
 pub fn peer_fingerprint(conn: &quinn::Connection) -> Result<Fingerprint, NetError> {
     Ok(peer_info(conn)?.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_identity_errors_are_reported_for_invalid_identity_values() {
+        assert!(matches!(
+            peer_info_from_identity(None),
+            Err(NetError::Tls(message)) if message == "peer presented no identity"
+        ));
+        assert!(matches!(
+            peer_info_from_identity(Some(Box::new(7_u8))),
+            Err(NetError::Tls(message)) if message == "unexpected peer identity type"
+        ));
+        assert!(matches!(
+            peer_info_from_identity(Some(Box::new(Vec::<
+                rustls::pki_types::CertificateDer<'static>,
+            >::new()))),
+            Err(NetError::Tls(message)) if message == "empty certificate chain"
+        ));
+        assert!(matches!(
+            peer_info_from_identity(Some(Box::new(vec![
+                rustls::pki_types::CertificateDer::from(vec![0]),
+            ]))),
+            Err(NetError::Tls(_))
+        ));
+    }
 }

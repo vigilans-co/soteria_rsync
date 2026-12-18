@@ -1725,3 +1725,137 @@ fn send_delta_file<W: Write>(
         },
     )
 }
+
+#[cfg(test)]
+mod file_table_tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::*;
+
+    fn entry(name: &[u8], kind: EntryKind) -> Entry {
+        Entry {
+            name: name.to_vec(),
+            kind,
+            size: 0,
+            mtime: srsync_proto::Timestamp { secs: 0, nanos: 0 },
+            mode: 0,
+            uid: 0,
+            gid: 0,
+            extra: None,
+        }
+    }
+
+    #[test]
+    fn file_table_resolves_sorted_listings_and_handles_invalid_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Arc::new(SafeRoot::open(tmp.path()).unwrap());
+        let table = FileTable::new(vec![root.clone()], vec![vec![b"base".to_vec()]]);
+        table.register_dir(FileId(1), Some(FileId(0)), b"parent".to_vec());
+        table.register_dir(FileId(3), Some(FileId(1)), b"child".to_vec());
+        table.register_listing(
+            FileId(20),
+            FileId(3),
+            0,
+            &[
+                entry(b"second", EntryKind::File),
+                entry(b"third", EntryKind::Symlink),
+            ],
+        );
+        table.register_listing(
+            FileId(10),
+            FileId(1),
+            0,
+            &[
+                entry(b"first", EntryKind::File),
+                entry(b"nested", EntryKind::Dir),
+            ],
+        );
+        table.register_listing(FileId(30), FileId(1), 0, &[]);
+
+        let first = table.resolve(FileId(10)).unwrap();
+        assert!(Arc::ptr_eq(&first.root, &root));
+        assert_eq!(
+            first.components,
+            vec![b"base".to_vec(), b"parent".to_vec(), b"first".to_vec()]
+        );
+        assert_eq!(first.kind, EntryKind::File);
+
+        let nested = table.resolve(FileId(11)).unwrap();
+        assert_eq!(
+            nested.components,
+            vec![b"base".to_vec(), b"parent".to_vec(), b"nested".to_vec()]
+        );
+        assert_eq!(nested.kind, EntryKind::Dir);
+        let child = table.resolve(FileId(20)).unwrap();
+        assert_eq!(
+            child.components,
+            vec![
+                b"base".to_vec(),
+                b"parent".to_vec(),
+                b"child".to_vec(),
+                b"second".to_vec()
+            ]
+        );
+        assert_eq!(table.resolve(FileId(21)).unwrap().kind, EntryKind::Symlink);
+        assert!(table.resolve(FileId(9)).is_none());
+        assert!(table.resolve(FileId(12)).is_none());
+
+        table.register_listing(
+            FileId(40),
+            FileId(999),
+            0,
+            &[entry(b"bad-parent", EntryKind::File)],
+        );
+        assert!(table.resolve(FileId(40)).is_none());
+        table.register_listing(
+            FileId(50),
+            FileId(0),
+            1,
+            &[entry(b"bad-root", EntryKind::File)],
+        );
+        assert!(table.resolve(FileId(50)).is_none());
+
+        let no_base = FileTable::new(vec![root], Vec::new());
+        no_base.register_listing(FileId(1), FileId(0), 0, &[entry(b"file", EntryKind::File)]);
+        assert!(no_base.resolve(FileId(1)).is_none());
+
+        let missing_parent = FileTable::new(
+            vec![Arc::new(SafeRoot::open(tmp.path()).unwrap())],
+            vec![Vec::new()],
+        );
+        missing_parent.register_dir(FileId(4), Some(FileId(999)), b"orphan".to_vec());
+        missing_parent.register_listing(
+            FileId(1),
+            FileId(4),
+            0,
+            &[entry(b"file", EntryKind::File)],
+        );
+        assert!(missing_parent.resolve(FileId(1)).is_none());
+    }
+
+    #[tokio::test]
+    async fn sender_rejects_an_empty_source_list_before_opening_streams() {
+        let (link, _peer) = crate::MemLink::pair();
+        let (events, _event_rx) = crate::EventSink::new(srsync_proto::EventLevel::Debug);
+        let ctx = SessionCtx {
+            link,
+            options: Arc::new(srsync_proto::SessionOptions::default()),
+            receive_policy: Arc::new(crate::ReceivePolicy::default()),
+            sig_cache: None,
+            local: None,
+            caps: 0,
+            fs: srsync_fs::platform(),
+            events,
+            stats: crate::StatsCollector::new(),
+            cancel: crate::CancellationToken::new(),
+            finish: crate::CancellationToken::new(),
+            tuning: crate::EngineTuning::default(),
+            location: "test".into(),
+        };
+
+        assert!(matches!(
+            run_sender(ctx, Vec::new()).await,
+            Err(EngineError::PathError(_))
+        ));
+    }
+}

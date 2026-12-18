@@ -3910,3 +3910,242 @@ mod policy_tests {
         assert_eq!(id_map.resolve_gid(84, true), 5678);
     }
 }
+
+#[cfg(test)]
+mod receiver_helper_tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::*;
+    use srsync_proto::EntryExtra;
+    use std::fs::{self, File};
+
+    fn entry(name: &[u8], kind: EntryKind) -> Entry {
+        Entry {
+            name: name.to_vec(),
+            kind,
+            size: 0,
+            mtime: Timestamp { secs: 1, nanos: 2 },
+            mode: 0o644,
+            uid: 1,
+            gid: 2,
+            extra: None,
+        }
+    }
+
+    fn table(root: &std::path::Path) -> DirTable {
+        let safe_root = srsync_fs::SafeRoot::open(root).unwrap();
+        DirTable::new(safe_root.try_clone_root().unwrap(), false)
+    }
+
+    fn listing(entries: Vec<Entry>) -> DirListing {
+        DirListing {
+            dir: FileId(0),
+            first: FileId(1),
+            entries,
+            last: true,
+        }
+    }
+
+    fn assert_listing_rejected(dl: &DirListing, root: &std::path::Path) {
+        let dir_table = table(root);
+        let mut seen = HashSet::from([FileId(0)]);
+        assert!(validate_listing(dl, &dir_table, &mut seen).is_err());
+    }
+
+    #[test]
+    fn lru_fd_cache_refreshes_recency_and_evicts_oldest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fd: OwnedFd = File::open(tmp.path()).unwrap().into();
+        let mut cache = LruFdCache::new(2);
+
+        assert!(cache.get(FileId(99)).is_none());
+        cache.insert(FileId(1), fd.try_clone().unwrap());
+        cache.insert(FileId(2), fd.try_clone().unwrap());
+        assert!(cache.get(FileId(1)).is_some());
+        cache.insert(FileId(1), fd.try_clone().unwrap());
+        cache.insert(FileId(3), fd);
+
+        assert!(cache.get(FileId(2)).is_none());
+        assert!(cache.get(FileId(1)).is_some());
+        assert!(cache.get(FileId(3)).is_some());
+    }
+
+    #[test]
+    fn directory_table_resolves_paths_and_caches_open_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join("child")).unwrap();
+        let dir_table = table(tmp.path());
+        let root_meta = entry(b"", EntryKind::Dir);
+        dir_table.set_root_meta(Some(root_meta.clone()));
+        dir_table.set_root_virtual_absent();
+        dir_table.insert_dir(
+            FileId(1),
+            DirInfo {
+                parent: Some(FileId(0)),
+                name: b"child".to_vec(),
+                rel_path: b"child".to_vec(),
+                depth: 1,
+                meta: None,
+                virtual_absent: false,
+                protected: false,
+            },
+        );
+
+        let root = dir_table.dir_info(FileId(0)).unwrap();
+        assert_eq!(root.meta.unwrap().mode, root_meta.mode);
+        assert!(root.virtual_absent);
+        assert!(dir_table.dir_info(FileId(99)).is_none());
+        assert_eq!(dir_table.full_rel_path(FileId(1), b"leaf"), b"child/leaf");
+        assert_eq!(dir_table.full_rel_path(FileId(99), b"leaf"), b"leaf");
+        assert!(dir_table.open_dir_fd(FileId(0)).is_ok());
+        assert!(dir_table.open_dir_fd(FileId(1)).is_ok());
+        assert!(dir_table.open_dir_fd(FileId(1)).is_ok());
+        assert_eq!(
+            dir_table.open_dir_fd(FileId(99)).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn listing_validation_rejects_malformed_peer_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let too_many = vec![entry(b"valid", EntryKind::File); MAX_ENTRIES_PER_LISTING + 1];
+        assert_listing_rejected(&listing(too_many), tmp.path());
+
+        let mut unknown_dir = listing(Vec::new());
+        unknown_dir.dir = FileId(8);
+        assert_listing_rejected(&unknown_dir, tmp.path());
+
+        let deep_table = table(tmp.path());
+        deep_table
+            .dirs
+            .write()
+            .unwrap()
+            .get_mut(&FileId(0))
+            .unwrap()
+            .depth = MAX_DEPTH;
+        assert!(
+            validate_listing(
+                &listing(vec![entry(b"file", EntryKind::File)]),
+                &deep_table,
+                &mut HashSet::from([FileId(0)])
+            )
+            .is_err()
+        );
+
+        let mut reserved = listing(vec![entry(b"file", EntryKind::File)]);
+        reserved.first = FileId(0);
+        assert_listing_rejected(&reserved, tmp.path());
+
+        let duplicate = listing(vec![entry(b"file", EntryKind::File)]);
+        let mut seen = HashSet::from([FileId(0), FileId(1)]);
+        assert!(validate_listing(&duplicate, &table(tmp.path()), &mut seen).is_err());
+
+        assert_listing_rejected(&listing(vec![entry(b"..", EntryKind::File)]), tmp.path());
+
+        let mut long_link = entry(b"link", EntryKind::Symlink);
+        long_link.extra = Some(Box::new(EntryExtra {
+            link_target: Some(vec![b'x'; MAX_SYMLINK_TARGET + 1]),
+            ..Default::default()
+        }));
+        assert_listing_rejected(&listing(vec![long_link]), tmp.path());
+
+        let mut too_many_xattrs = entry(b"file", EntryKind::File);
+        too_many_xattrs.extra = Some(Box::new(EntryExtra {
+            xattrs: vec![(b"user.key".to_vec(), Vec::new()); MAX_XATTR_NAMES + 1],
+            ..Default::default()
+        }));
+        assert_listing_rejected(&listing(vec![too_many_xattrs]), tmp.path());
+
+        let mut too_large_xattrs = entry(b"file", EntryKind::File);
+        too_large_xattrs.extra = Some(Box::new(EntryExtra {
+            xattrs: vec![(b"user.key".to_vec(), vec![b'x'; MAX_XATTRS_BYTES])],
+            ..Default::default()
+        }));
+        assert_listing_rejected(&listing(vec![too_large_xattrs]), tmp.path());
+
+        let mut unknown_hardlink = entry(b"file", EntryKind::File);
+        unknown_hardlink.extra = Some(Box::new(EntryExtra {
+            hard_link_to: Some(FileId(99)),
+            ..Default::default()
+        }));
+        assert_listing_rejected(&listing(vec![unknown_hardlink]), tmp.path());
+
+        let mut valid_hardlink = entry(b"second", EntryKind::File);
+        valid_hardlink.extra = Some(Box::new(EntryExtra {
+            hard_link_to: Some(FileId(1)),
+            ..Default::default()
+        }));
+        let valid_entries = listing(vec![entry(b"first", EntryKind::File), valid_hardlink]);
+        let mut seen = HashSet::from([FileId(0)]);
+        assert!(validate_listing(&valid_entries, &table(tmp.path()), &mut seen).is_ok());
+        assert!(validate_listing(&valid_entries, &table(tmp.path()), &mut seen).is_err());
+    }
+
+    #[test]
+    fn basis_hash_helpers_copy_exact_ranges_and_report_truncation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let basis_path = tmp.path().join("basis");
+        fs::write(&basis_path, b"0123456789").unwrap();
+        let basis = File::open(basis_path).unwrap();
+        let mut hasher = blake3::Hasher::new();
+        hash_basis_region(&basis, 2, 4, &mut hasher).unwrap();
+        assert_eq!(hasher.finalize(), blake3::hash(b"2345"));
+
+        let output_path = tmp.path().join("output");
+        let mut output = File::create(&output_path).unwrap();
+        let mut copy_hasher = blake3::Hasher::new();
+        copy_from_basis_hashing(&basis, 4, 3, &mut output, &mut copy_hasher).unwrap();
+        assert_eq!(fs::read(output_path).unwrap(), b"456");
+        assert_eq!(copy_hasher.finalize(), blake3::hash(b"456"));
+
+        assert_eq!(
+            hash_basis_region(&basis, 9, 2, &mut blake3::Hasher::new())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        let mut output = File::create(tmp.path().join("truncated-output")).unwrap();
+        assert_eq!(
+            copy_from_basis_hashing(&basis, 9, 2, &mut output, &mut blake3::Hasher::new())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn source_entry_match_checks_kind_size_and_timestamp() {
+        let mut stat = srsync_fs::RawStat {
+            kind: EntryKind::File,
+            size: 5,
+            mtime: Timestamp { secs: 4, nanos: 7 },
+            mode: 0,
+            uid: 0,
+            gid: 0,
+            dev: 0,
+            ino: 0,
+            nlink: 0,
+        };
+        let source = Entry {
+            name: b"file".to_vec(),
+            kind: EntryKind::File,
+            size: 5,
+            mtime: stat.mtime,
+            mode: 0,
+            uid: 0,
+            gid: 0,
+            extra: None,
+        };
+        assert!(source_matches_entry(stat, &source));
+        stat.kind = EntryKind::Dir;
+        assert!(!source_matches_entry(stat, &source));
+        stat.kind = EntryKind::File;
+        stat.size += 1;
+        assert!(!source_matches_entry(stat, &source));
+        stat.size = source.size;
+        stat.mtime.nanos += 1;
+        assert!(!source_matches_entry(stat, &source));
+    }
+}
