@@ -1299,7 +1299,7 @@ dependencies = [
 
 [[package]]
 name = "srsync-cli"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "assert_cmd",
  "base64",
@@ -1328,7 +1328,7 @@ dependencies = [
 
 [[package]]
 name = "srsync-delta"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "blake3",
  "fastcdc",
@@ -1339,7 +1339,7 @@ dependencies = [
 
 [[package]]
 name = "srsync-engine"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -1359,7 +1359,7 @@ dependencies = [
 
 [[package]]
 name = "srsync-fs"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "libc",
  "rayon",
@@ -1373,7 +1373,7 @@ dependencies = [
 
 [[package]]
 name = "srsync-net"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -1393,7 +1393,7 @@ dependencies = [
 
 [[package]]
 name = "srsync-proto"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "postcard",
  "proptest",
